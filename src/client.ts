@@ -180,50 +180,101 @@ const CLOCK_WINDOW = 8;
 const CLOCK_INTERVAL = 30000;
 /** Two honest samples agree within half their round trips; this covers clock drift and whole-ms `ts` on top. */
 const CLOCK_SLACK = 25;
+/** The wall clock and the monotonic clock may drift apart this much since the best sample before one of them must have jumped. */
+const CLOCK_JUMP = 1000;
+/** A ping slower than this says too little about the server's time to use. */
+const CLOCK_SLOW = 5000;
 const monotonic = (): number => globalThis.performance?.now?.() ?? Date.now();
 interface ClockLink { send(frame: Record<string, Json>): boolean; connected(): boolean }
+interface ClockSample { offset: number; rtt: number; wall: number; mono: number }
 /**
  * Estimates the server clock from the `ts` on ping acks, NTP-style: offset = ts − (sent + rtt / 2).
- * Offsets are kept against this device's monotonic clock, so a step of the wall clock (NTP, a user
- * changing the time) does not move `now()`. The sample with the lowest round trip wins, because its
- * error (at most rtt / 2) is smallest. A sample that cannot be true together with the best one means a
- * clock moved (such as a device that slept): then the window starts over from that sample. Samples
- * also restart with every connection.
+ * Offsets are kept against this device's monotonic clock, so a small step of the wall clock does not
+ * move `now()`. The sample with the lowest round trip wins, because its error (at most rtt / 2) is
+ * smallest. A sample that cannot be true together with the best one means a clock moved: then the
+ * window starts over from that sample. When the wall clock and the monotonic clock drift apart by
+ * more than a second since the best sample, one of them jumped: most often the monotonic clock stood
+ * still while the device slept. Then `now()` follows the wall clock and the clock measures again at
+ * once, as it does when the page becomes visible again. Samples also restart with every connection.
  */
 class ServerClock implements Clock {
   /** Wall time at monotonic zero, fixed when the client is made. */
   private readonly origin = Date.now() - monotonic();
-  private best: { offset: number; rtt: number } | null = null;
+  private best: ClockSample | null = null;
   private wanted = false;
-  private samples: { offset: number; rtt: number }[] = [];
+  private samples: ClockSample[] = [];
   private count = 0;
   private serial = 0;
   private outstanding?: { id: string; mono: number };
   private timer?: ReturnType<typeof setTimeout>;
+  private listening = false;
+  private readonly onVisible = (): void => {
+    if (globalThis.document?.visibilityState !== 'hidden') this.again();
+  };
   constructor(private readonly link: ClockLink) {}
   private base(): number { return this.origin + monotonic(); }
   // Reading the clock in any way starts the measurement.
   get offset(): number { this.want(); return this.best ? Math.round(this.base() + this.best.offset - Date.now()) || 0 : 0; }
   get rtt(): number | null { this.want(); return this.best?.rtt ?? null; }
   get synced(): boolean { return this.rtt !== null; }
-  now(): number { this.want(); return this.best ? Math.round(this.base() + this.best.offset) : Date.now(); }
+  now(): number {
+    this.want();
+    this.watch();
+    return this.best ? Math.round(this.base() + this.best.offset) : Date.now();
+  }
   remaining(deadline: number): number { return Math.max(0, deadline - this.now()); }
   /** Start measuring now or at the next connection; nothing is sent before a game needs the clock. */
   want(): void {
     if (this.wanted) return;
     this.wanted = true;
+    this.listen();
     if (this.link.connected()) this.ping();
   }
   connected(): void {
     this.stop();
     this.samples = [];
     this.count = 0;
-    if (this.wanted) this.ping();
+    if (this.wanted) {
+      this.listen();
+      this.ping();
+    }
   }
   stop(): void {
     clearTimeout(this.timer);
     this.timer = undefined;
     this.outstanding = undefined;
+  }
+  /** The client closed: stop listening to the page as well. */
+  release(): void {
+    this.stop();
+    if (!this.listening) return;
+    this.listening = false;
+    globalThis.document?.removeEventListener?.('visibilitychange', this.onVisible);
+    globalThis.removeEventListener?.('pageshow', this.onVisible);
+  }
+  private listen(): void {
+    if (this.listening || !globalThis.document?.addEventListener) return;
+    this.listening = true;
+    globalThis.document.addEventListener('visibilitychange', this.onVisible);
+    globalThis.addEventListener?.('pageshow', this.onVisible);
+  }
+  /** The page is back, or a clock jumped: measure again right away (never from inside `now()` itself), a full burst. */
+  private again(): void {
+    this.watch();
+    this.count = 0;
+    this.later(1);
+  }
+  /** When the wall and monotonic clocks drifted apart since the best sample, follow the wall clock and start over. */
+  private watch(): void {
+    const best = this.best;
+    if (!best) return;
+    const wall = Date.now();
+    const mono = monotonic();
+    const drift = wall - best.wall - (mono - best.mono);
+    if (Math.abs(drift) <= CLOCK_JUMP) return;
+    this.best = { ...best, offset: best.offset + drift, wall, mono };
+    this.samples = [];
+    if (this.wanted && this.link.connected()) this.again();
   }
   /** Handles the ack or error of one of its own pings; returns false for anything else. */
   receive(message: Record<string, unknown>): boolean {
@@ -235,8 +286,14 @@ class ServerClock implements Clock {
     if (message.type !== 'ack') this.later(CLOCK_INTERVAL);
     else if (!Number.isFinite(ts) || ts <= 0) return true; // An engine before 0.10: no server time to sync to.
     else {
-      const rtt = Math.max(0, monotonic() - sent.mono);
-      const sample = { offset: ts - (this.origin + sent.mono + rtt / 2), rtt };
+      const mono = monotonic();
+      const rtt = Math.max(0, mono - sent.mono);
+      if (rtt > CLOCK_SLOW) {
+        this.later(1000);
+        return true;
+      }
+      this.watch();
+      const sample = { offset: ts - (this.origin + sent.mono + rtt / 2), rtt, wall: Date.now(), mono };
       const best = this.best;
       if (best && this.samples.length && Math.abs(sample.offset - best.offset) > (sample.rtt + best.rtt) / 2 + CLOCK_SLACK) this.samples = [];
       this.samples.push(sample);
@@ -296,7 +353,7 @@ export class MiniEngine<P = Json, S = Record<string, Json>, V = Json> {
   private readonly live: RealtimeChannel;
   // True private fields: a game may put properties of its own on the client, such as `client.fired`.
   readonly #sync: ServerClock;
-  /** `timer.fired` this page already passed on, as `id`␀`deadline`: the engine repeats one until it is confirmed. */
+  /** `timer.fired` this client already passed on, as `id`␀`deadline`: the engine repeats one until it is confirmed. */
   readonly #fired = new Set<string>();
   private readonly options: MiniEngineOptions;
   private readonly listeners = new Map<string, Set<(value: never) => void>>();
@@ -431,7 +488,7 @@ export class MiniEngine<P = Json, S = Record<string, Json>, V = Json> {
       this.retry = setTimeout(() => this.open(), delay + Math.random() * delay * 0.2);
     };
   }
-  /** At least once from the engine, at most once per page to the game; then confirmed, also a repeat. */
+  /** At least once from the engine, at most once per client to the game; then confirmed, also a repeat. */
   #timerFired(fired: TimerFired): void {
     const key = `${fired.id}\u0000${fired.deadline}`;
     if (!this.#fired.has(key)) {
@@ -498,7 +555,7 @@ export class MiniEngine<P = Json, S = Record<string, Json>, V = Json> {
     const error = new MiniEngineError('Verbinding gesloten.', 'closed');
     this.rejectPending(error);
     this.live.clear();
-    this.#sync.stop();
+    this.#sync.release();
     for (const fail of [...this.waiters]) fail(error);
     const socket = this.socket;
     this.socket = undefined;

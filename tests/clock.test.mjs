@@ -83,7 +83,7 @@ test('the clock keeps the sample with the lowest round trip and is off by at mos
   }
 });
 
-test('a step of the device clock does not move the server clock', () => {
+test('a small step of the device clock does not move the server clock; a jump follows the wall clock and measures again', async () => {
   const clocks = fakeClocks();
   try {
     const {client, socket} = attach();
@@ -94,14 +94,68 @@ test('a step of the device clock does not move the server clock', () => {
       clocks.pass(10);
       socket.receive({type:'ack', request_id:ping.request_id, ts:clocks.wall - 5 + 5000});
     }
-    const server = () => clocks.wall + 5000;
-    assert.equal(clock.now(), server());
-    clocks.wall += 60_000; // NTP or someone setting the time; the monotonic clock does not jump
-    assert.equal(clock.now(), server() - 60_000, 'still the server time');
-    assert.equal(clock.offset, -55_000, 'offset is against the device clock, which moved');
+    let server = clocks.wall + 5000;
+    assert.equal(clock.now(), server);
+    const before = pings(socket).length;
+    // The device slept 20 s: the wall clock and the server moved on, the monotonic clock stood still.
+    clocks.wall += 20_000;
+    server += 20_000;
+    assert.equal(clock.now(), server, 'it follows the wall clock at once');
+    assert.equal(pings(socket).length, before, 'never sends from inside now()');
+    await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(pings(socket).length, before + 1, 'and measures again right after');
+    clocks.wall += 800; // NTP corrects the device clock a little; the monotonic clock keeps going
+    assert.equal(clock.now(), server, 'a correction under a second does not move it');
     client.close();
   } finally {
     clocks.restore();
+  }
+});
+
+test('a ping slower than five seconds is no measurement', () => {
+  const clocks = fakeClocks();
+  try {
+    const {client, socket} = attach();
+    const clock = client.clock;
+    void clock.now();
+    const ping = pings(socket).at(-1);
+    clocks.pass(6000);
+    socket.receive({type:'ack', request_id:ping.request_id, ts:clocks.wall + 2000});
+    assert.equal(clock.synced, false);
+    assert.equal(clock.now(), clocks.wall);
+    client.close();
+  } finally {
+    clocks.restore();
+  }
+});
+
+test('the page becoming visible again measures again, and closing stops listening', async () => {
+  const listeners = new Map();
+  const document = {
+    visibilityState: 'visible',
+    addEventListener: (type, fn) => listeners.set(type, fn),
+    removeEventListener: (type, fn) => { if (listeners.get(type) === fn) listeners.delete(type); },
+  };
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: document });
+  try {
+    const {client, socket} = attach();
+    void client.clock.now();
+    socket.receive({type:'ack', request_id:pings(socket).at(-1).request_id, ts:Date.now()});
+    await new Promise(resolve => setTimeout(resolve, 5));
+    for (let i = 0; i < 4; i++) socket.receive({type:'ack', request_id:pings(socket).at(-1).request_id, ts:Date.now()});
+    const settled = pings(socket).length;
+    document.visibilityState = 'hidden';
+    listeners.get('visibilitychange')();
+    await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(pings(socket).length, settled, 'hidden: nothing');
+    document.visibilityState = 'visible';
+    listeners.get('visibilitychange')();
+    await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(pings(socket).length, settled + 1, 'visible again: a new burst starts');
+    client.close();
+    assert.equal(listeners.has('visibilitychange'), false, 'close() removes the listener');
+  } finally {
+    delete globalThis.document;
   }
 });
 
