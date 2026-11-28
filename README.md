@@ -64,6 +64,7 @@ npx -p @casb02/mini-engine-sdk create-mini-game --help
 | `buzzer` | Who presses first after the signal? | `client.realtime` presses ranked by the engine's `ts`, a 150 ms window, false starts, the host deciding with `setState` |
 | `beurten` | Take turns rolling a die; a 1 loses the turn's points. | A turn order, dice thrown by the host, players who leave, the offline skip after 30 seconds |
 | `leeg` | A bare start: lobby, start, one example move and an end. | The smallest complete loop of action → referee → state |
+| `quiz-regels` | The quiz, with its rules written as one definition (Mini Engine 0.10+). | [`defineGame`](#rules-as-one-definition-definegame): pure rules, `runGame` as the referee, `testGame` in the tests (the scaffold adds a copy of the SDK as `types/mini-engine.js` for them) |
 
 Every template declares `host_modes: ["playing", "tv"]` with `playing` as the default, and contains `manifest.json`, the role pages, `assets/app.js` (views and the host's referee), `assets/logic.js` (pure rules) with `tests/logic.test.mjs`, `assets/room.js` (session, connection, room code, lobby), `assets/texts.js` (every word, Dutch or English), `assets/style.css`, `assets/icon.svg`, a README in the chosen language, `jsconfig.json` with `types/`, and `.meignore`. With `--look mini-engine-ui` the [MiniEngineUI](skills/mini-engine-ui/SKILL.md) kit is copied to `assets/ui/` and applied with the chosen theme (`kalk`, `nacht`, `vilt` or `studio`).
 
@@ -188,6 +189,56 @@ Treat `client.room` and everything in it as read-only. After a small frame the S
 Outstanding commands reject on disconnect or timeout. Transient closures reconnect with bounded exponential backoff and fresh authentication; the SDK **never automatically replays commands**. After an uncertain result, inspect the latest snapshot. For an intentional retry of the same server-runtime action, reuse its explicit `actionId` (1–64 characters); server deduplication is scoped to actor and round and retains its last 256 ids. Host-runtime action acknowledgements confirm delivery to the host queue, not durable gameplay processing.
 
 `MiniEngineError` exposes `.code` and optional HTTP `.status`. Explicitly handle errors from returned promises. An `error` event does not consume a rejected request promise.
+
+## Rules as one definition: defineGame
+
+Since SDK 0.8. Game pages load the SDK the engine serves, and Mini Engine 0.10 is the first to serve SDK 0.8: a game that uses `runGame` needs a server with Mini Engine 0.10 or later. `me game upload` and `me doctor` warn when the server is older. A host-runtime game can write its rules as pure functions, `(state, move) → next state`, and leave the host loop to the SDK. The rules never touch the network, the DOM, `Math.random()` or the clock, so a unit test plays them without an engine, and the same object could later run on a server.
+
+```js
+// assets/logic.js: imports nothing at runtime, so Node loads it too.
+/** @type {import('/sdk/mini-engine.js').GameDefinition<{ votes: Record<string, boolean>, open: boolean, deadline: number }>} */
+export default {
+  setup: ctx => ({ votes: {}, open: true, deadline: ctx.timer('close', 60_000) }),
+  actions: {
+    vote(state, data, ctx) {
+      if (!state.open) return ctx.reject('closed');
+      if (typeof data.yes !== 'boolean') return ctx.reject('bad_vote');
+      state.votes[ctx.actor] = data.yes;            // change the draft, or return a new state
+    },
+  },
+  on: { timer: (state, timer, ctx) => { state.open = false; ctx.finish(); } },
+  view: {
+    public: state => ({ open: state.open, count: Object.keys(state.votes).length }),   // required
+    player: (state, playerId) => (playerId in state.votes ? { yes: state.votes[playerId] } : undefined),
+  },
+};
+```
+
+```js
+// assets/app.js, on every page
+import { runGame } from '/sdk/mini-engine.js';
+import rules from './logic.js';
+const game = runGame(client, rules, { onError: showError });
+game.onReject(({ action, reason }) => showError(new Error(`${action}: ${reason}`)));
+yesButton.onclick = () => game.act('vote', { yes: true }); // a player's action, or the host's own move
+```
+
+| Export | Behavior |
+| --- | --- |
+| `defineGame(def)` | Checks `{gameData?, setup, actions?, commands?, view, on?}` and returns it, typed (`GameDefinition<State, Settings, Data>`). `view.public` is required, so nothing is public by accident; `public: state => state` makes the whole state public. `runGame` and `testGame` call it themselves. |
+| `runGame(client, def, {onError?, loadGameData?, now?})` | On the host page the referee; on other pages a thin sender. Returns `{act(name, data?), command(name, data?), onReject(fn), state, privateState(), stop()}`. `state` is a frozen copy. |
+| `testGame(def, {players?, hostPlayerId?, settings?, gameData?, set?, seed?, now?, strict?})` | Plays the same steps synchronously on a fake clock: `start()`, `act(seat, name, data?)`, `command(name, data?)`, `advance(ms, {away?})`, `join(player)`, `leave(seat)`, `changeSettings(settings)`, `view(seat \| null)`, `update()`, plus `state`, `status`, `timers` and `awards`. |
+| `GameRejection` | `{reason, action, details}`: what `ctx.reject(reason, details?)` throws, what `testGame` throws, and what `onReject` receives. |
+
+- **Rules.** `setup(ctx)` returns the first state when the room runs without one. `actions[name](state, data, ctx)` handles a seat's move (`ctx.actor`), `commands[name]` a host button (players cannot send those), `on.timer`, `on.join`, `on.leave` and `on.settings` the rest. A rule gets a JSON draft: change it and return nothing, or return a new state. A refusal (`ctx.reject`) or an exception leaves the state, the generator, the timers and the effects as they were. `ctx.reject` throws: a `try`/`catch` around it in a rule swallows the refusal. `data` is always an object (anything else arrives as `{}`; data nested more than 64 levels is refused as `invalid_data`); check every field.
+- **Bugs.** A rule that throws refuses the move as `error`; a hook (`on.*`) that throws is rolled back; a `setup` that throws ends the game like `ctx.reject` there. Each goes to `onError` once per step, and the game goes on: seats, settings and the due timer are settled anyway, so a broken hook does not run again for the same event.
+- **ctx.** `actor`, `players`, `hostPlayerId`, `settings`, `gameData` (what `def.gameData(raw, {set})` made of data.json or the room's set; loaded once), `set`, `now`, `random()` and `shuffle(list)` (sfc32, seeded with `crypto.getRandomValues` at setup and stored in `host_state`), `reject(reason, details?)`, `timer(id, ms, data?)` (returns the due time) and `clearTimer(id)`, `award(playerId, achievementId)` and `finish()`. `ctx.now` is the host's clock when the step runs, so a timer step can be late; in `testGame` a timer step runs at the timer's own due time, and `advance(ms, {away: true})` plays a host that was away (the clock jumps first, then the overdue timers fire).
+- **Views.** `view.public(state, ctx)` becomes `public_state`, `view.player(state, playerId, ctx)` becomes `player_states[playerId]` for each seat in the room (`undefined`: nothing). A view must handle every state, also right after a seat left (the state may still name a player `ctx.players` no longer has). One that throws does not stop the game: that layer keeps what was published before, and `onError` hears it once; `testGame` computes every view after every step, so a test finds it first. `host_state` belongs to the runtime: `{me: 1, state, rng, seq, token, seats, settings, timers, effects}`, the whole state included, so a state counts about twice against the 64 KiB limit.
+- **The host loop.** Actions, the host's own moves, commands, timers and snapshot syncs run one at a time in one queue, each on the latest snapshot. After `version_conflict`, `invalid_request` (a seat left between reading and writing) or an unsure write (`disconnected`, `not_connected`, `request_timeout`, `closed`), the step waits for a newer snapshot and runs again on it, at most three times. Every write carries its own `token`; when one of a step's writes turns out to have landed after all, that write counts and none is applied twice. A reloaded host page continues from `host_state`, also when `runGame` starts after the first snapshot; overdue timers fire at once.
+- **Effects.** `award` and `finish` are stored in `host_state` with the step that made them and run after it is published, and again after a lost connection or a host reload while the room is still `running`. An award twice is harmless: the engine answers `already_earned` and tells the room only once. Guests are skipped; `not_eligible` and `rate_limit` are quiet.
+- **What the host tab does not do.** Timers run on the host page with `setTimeout`: while that tab is closed, reloading or held in the background by the browser, they wait (a countdown on the phones keeps running), and the overdue ones fire when it is back. Actions that were queued in a host tab that reloads are lost; players send them again. Stopping the referee (`stop()`) ends writes and effects.
+- **Refusals.** The host sends `{action, reason, details}` on the realtime channel `me:reject` to that player only, within the engine's 2 KiB per message (`reason` cut to 64 characters, `details` dropped when too large); `game.onReject` there accepts it only from the host. Like all realtime it can be lost; the state is the truth. Bugs and failed publishes go to `onError` (the player hears `error` or `failed`).
+- **Determinism.** Keys are sorted on every step, so a rule sees the same order before and after a reload. `testGame` (with `strict`, the default) makes `Math.random()`, `Date.now()`, `Date()`, `new Date()` without arguments and `performance.now()` throw inside rules and views, and checks that every published state is JSON within 64 KiB.
 
 ## Realtime
 

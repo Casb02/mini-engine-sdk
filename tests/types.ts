@@ -209,3 +209,44 @@ void removed;
 const presence: PresenceUpdate = { type: 'presence', host_connected: true, players: [{ id: 'p1', connected: false, ready: true }] };
 const versionOnly: VersionUpdate = { type: 'version', version: 4 };
 void presence; void versionOnly;
+
+// 0.8: rules as one definition; the SDK runs the host loop.
+import { GameRejection, defineGame, runGame, testGame, type GameDefinition, type GameSeatContext, type RunningGame } from '@casb02/mini-engine-sdk';
+interface Tally { open: boolean; votes: Record<string, boolean>; deadline: number }
+const tallyGame = defineGame<Tally, { prompt: string }>({
+  setup: ctx => ({ open: true, votes: {}, deadline: ctx.timer('close', 30_000) }),
+  actions: {
+    vote(state, data, ctx) {
+      const seat: string = ctx.actor; void seat;
+      if (!state.open) ctx.reject('closed');
+      if (typeof data.yes !== 'boolean') return ctx.reject('bad_vote', { got: data.yes ?? null });
+      state.votes[ctx.actor] = data.yes;
+    },
+    reset: state => ({ ...state, votes: {} }),
+  },
+  commands: { close: (state, _data, ctx) => { const prompt: string = ctx.settings.prompt; void prompt; ctx.finish(); return { ...state, open: false }; } },
+  view: { public: state => ({ open: state.open, count: Object.keys(state.votes).length }), player: (state, id) => state.votes[id] },
+  on: { timer: (state, timer) => { const id: string = timer.id; void id; state.open = false; }, leave: (state, ctx) => { delete state.votes[ctx.actor]; } },
+});
+const typedDefinition: GameDefinition<Tally, { prompt: string }> = tallyGame;
+void typedDefinition;
+const running: RunningGame<Tally> = runGame(client, tallyGame, { onError: error => { const message: string = error.message; void message; } });
+void running.act('vote', { yes: true });
+const current: Tally | null = running.state; void current;
+const mine: { yes: boolean } | null = running.privateState<{ yes: boolean }>(); void mine;
+running.onReject(rejection => { const reason: string = rejection.reason; const isRejection: boolean = rejection instanceof GameRejection; void reason; void isRejection; });
+const tested = testGame(tallyGame, { players: ['dani', { id: 'sander', name: 'Sander' }], settings: { prompt: 'Ja?' }, seed: 'feest' });
+const started: Tally = tested.start(); void started;
+tested.advance(30_000);
+tested.advance(60_000, { away: true });
+const seen: Json = tested.view('dani').public_state; void seen;
+declare const seatContext: GameSeatContext<{ prompt: string }>;
+const pickedOne: number[] = seatContext.shuffle([1, 2, 3]); void pickedOne;
+// @ts-expect-error settings keep their type
+void testGame(tallyGame, { settings: { prompt: 1 } });
+// @ts-expect-error a rule returns the state or nothing
+defineGame<Tally>({ setup: () => ({ open: true, votes: {}, deadline: 0 }), actions: { vote: () => 42 } });
+// @ts-expect-error setup is required
+defineGame<Tally>({ actions: {} });
+// @ts-expect-error view.public is required, so nothing is public by accident
+defineGame<Tally>({ setup: () => ({ open: true, votes: {}, deadline: 0 }), view: { player: () => undefined } });
