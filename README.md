@@ -192,6 +192,8 @@ Outstanding commands reject on disconnect or timeout. Transient closures reconne
 
 Before its first snapshot the engine can refuse a connection with an `error` without `request_id`. Two refusals are transient: `auth_timeout`, when `auth` arrived after the engine's five seconds (a page whose main thread was busy as the socket opened, such as a slow phone still parsing a large script), and `internal_error`. After those the client reconnects with the same backoff and emits no `error`. Any other refusal (`unauthorized`, `room_not_found`, …) emits `error`, sets status `disconnected` and stops retrying. Up to SDK 0.7 `auth_timeout` stopped the client too.
 
+A client waiting out the backoff tries again at once when the page comes back into view, such as a phone that was locked. Back in view with a connection that still looks open, it sends a `ping`, which every engine acknowledges. Without an answer within 4 s it closes that socket and connects again at once: after a phone was unlocked a socket can look open and be dead, and its close event can take a minute. Coming back into view never connects within the cooldown after `rate_limit`, never opens a second socket (`visibilitychange` and `pageshow` together count once), and does nothing after `close()` or a final close; the `pagehide`/`pageshow` pattern with `close()` and `resume()` keeps working.
+
 `MiniEngineError` exposes `.code` and optional HTTP `.status`. Explicitly handle errors from returned promises. An `error` event does not consume a rejected request promise.
 
 ## Rules as one definition: defineGame

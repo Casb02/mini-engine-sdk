@@ -191,6 +191,145 @@ test('auth timeouts that keep coming back off like a dropped connection, to at m
   delays.forEach((delay,i)=>assert.ok(delay>=steps[i]&&delay<=steps[i]*1.2,`attempt ${i}: ${delay} ms`));
 });
 
+/** A page that goes out of view and comes back, with the events a browser sends; `restore()` puts the globals back. */
+function fakePage() {
+  const doc = new EventTarget(), win = new EventTarget();
+  doc.visibilityState = 'visible';
+  const saved = Object.getOwnPropertyDescriptors(globalThis);
+  Object.defineProperty(globalThis, 'document', { configurable:true, value:doc });
+  globalThis.addEventListener = win.addEventListener.bind(win);
+  globalThis.removeEventListener = win.removeEventListener.bind(win);
+  return {
+    on: (type, fn) => win.addEventListener(type, fn),
+    hide() { doc.visibilityState='hidden'; doc.dispatchEvent(new Event('visibilitychange')); win.dispatchEvent(new Event('pagehide')); },
+    // Unlocked: only visibilitychange. Out of the back/forward cache: pageshow as well.
+    show({ pageshow = true } = {}) { doc.visibilityState='visible'; doc.dispatchEvent(new Event('visibilitychange')); if (pageshow) win.dispatchEvent(new Event('pageshow')); },
+    restore() {
+      for (const name of ['document','addEventListener','removeEventListener']) {
+        if (saved[name]) Object.defineProperty(globalThis, name, saved[name]); else delete globalThis[name];
+      }
+    },
+  };
+}
+
+test('reconnecting: backoff after auth_timeout, at once when the page is back in view, never within the rate_limit cooldown and never after a lasting refusal', t => {
+  t.mock.timers.enable({ apis:['setTimeout','Date'], now:1_000_000 });
+  t.mock.method(Math, 'random', () => 0);
+  const page = fakePage();
+  const first = Socket.sockets.length;
+  const made = () => Socket.sockets.length - first;
+  // Never two sockets at a time: every socket but the last is closed.
+  const one = () => assert.ok(Socket.sockets.slice(first, -1).every(socket => socket.readyState === 3), 'one socket at a time');
+  const refuse = (socket, code) => socket.receive({ type:'error', request_id:null, error:{ code, message:'Nee' } });
+  try {
+    const client = new MiniEngine({ code:'ABCDEF', token:'secret', WebSocket:Socket, baseUrl:'https://party.test' }).connect();
+    let socket = Socket.sockets.at(-1); socket.open();
+    refuse(socket, 'auth_timeout');
+    t.mock.timers.tick(499);
+    assert.equal(made(), 1, 'auth_timeout: not before the backoff of 500 ms');
+    t.mock.timers.tick(1);
+    assert.equal(made(), 2, 'auth_timeout: then a new socket');
+
+    socket = Socket.sockets.at(-1); socket.open();
+    refuse(socket, 'auth_timeout');
+    t.mock.timers.tick(200);
+    assert.equal(made(), 2, 'the second backoff is 1000 ms');
+    page.hide();
+    page.show();
+    assert.equal(made(), 3, 'back in view: at once, and one socket for visibilitychange and pageshow');
+    t.mock.timers.tick(5000);
+    assert.equal(made(), 3, 'the backoff timer is gone');
+    one();
+
+    socket = Socket.sockets.at(-1); socket.open();
+    socket.receive({ type:'snapshot', room:snapshot(2) });
+    socket.receive({ type:'closed', reason:'rate_limit' });
+    t.mock.timers.tick(1000);
+    page.hide();
+    page.show();
+    assert.equal(made(), 3, 'rate_limit: back in view within the cooldown of 1.2 s does not connect');
+    t.mock.timers.tick(199);
+    assert.equal(made(), 3);
+    t.mock.timers.tick(1);
+    assert.equal(made(), 4, 'rate_limit: after the cooldown');
+    one();
+
+    for (const [connected, lasting] of [[false, s => refuse(s, 'unauthorized')], [true, s => s.receive({ type:'closed', reason:'session_replaced' })]]) {
+      socket = Socket.sockets.at(-1); socket.open();
+      if (connected) socket.receive({ type:'snapshot', room:snapshot(3) });
+      lasting(socket);
+      const count = made();
+      page.hide();
+      page.show();
+      t.mock.timers.tick(60_000);
+      assert.equal(made(), count, 'a lasting refusal or close: no attempt, also not back in view');
+      client.resume();
+    }
+    client.close();
+    const count = made();
+    page.hide();
+    page.show();
+    t.mock.timers.tick(60_000);
+    assert.equal(made(), count, 'close(): no attempt');
+
+    // The games close the client on pagehide and resume it on pageshow: still one new socket.
+    page.on('pagehide', () => client.close());
+    page.on('pageshow', () => client.resume());
+    client.resume();
+    socket = Socket.sockets.at(-1); socket.open();
+    socket.receive({ type:'snapshot', room:snapshot(4) });
+    page.hide();
+    assert.equal(socket.readyState, 3);
+    page.show();
+    assert.equal(made(), count + 2);
+    one();
+    client.close();
+  } finally { page.restore(); }
+});
+
+test('back in view, an open connection has to answer a ping within 4 s, or the client connects again at once', async t => {
+  t.mock.timers.enable({ apis:['setTimeout','Date'], now:1_000_000 });
+  const page = fakePage();
+  const pings = socket => socket.sent.filter(message => message.type === 'ping');
+  try {
+    const client = new MiniEngine({ code:'ABCDEF', token:'secret', WebSocket:Socket, baseUrl:'https://party.test', requestTimeout:60_000 }).connect();
+    const socket = Socket.sockets.at(-1); socket.open();
+    page.hide();
+    page.show();
+    assert.deepEqual(pings(socket), [], 'no ping before the snapshot: the engine wants auth first');
+    socket.receive({ type:'snapshot', room:snapshot(2) });
+
+    page.hide();
+    page.show();
+    assert.equal(pings(socket).length, 1, 'one ping for visibilitychange and pageshow');
+    assert.match(pings(socket)[0].request_id, /^alive-/);
+    socket.receive({ type:'ack', request_id:pings(socket)[0].request_id, ts:Date.now() });
+    t.mock.timers.tick(10_000);
+    assert.equal(Socket.sockets.at(-1), socket, 'answered: the connection stays');
+
+    page.hide();
+    page.show({ pageshow:false });
+    page.hide();
+    t.mock.timers.tick(10_000);
+    assert.equal(Socket.sockets.at(-1), socket, 'out of view before the answer could come: no verdict');
+
+    const pending = client.action('vote');
+    page.show({ pageshow:false });
+    t.mock.timers.tick(3999);
+    assert.equal(Socket.sockets.at(-1), socket);
+    t.mock.timers.tick(1);
+    const next = Socket.sockets.at(-1);
+    assert.notEqual(next, socket, 'no answer: a new socket at once');
+    assert.equal(socket.readyState, 3, 'and the dead one is closed');
+    await assert.rejects(pending, error => error.code === 'disconnected');
+    next.open();
+    next.receive({ type:'snapshot', room:snapshot(5) });
+    socket.receive({ type:'snapshot', room:snapshot(99) });
+    assert.equal(client.room.version, 5, 'the old socket no longer counts');
+    client.close();
+  } finally { page.restore(); }
+});
+
 test('once removes itself, waits can time out/abort/close and ready is correlated', async () => {
   const {client,socket}=attach({requestTimeout:5});
   let count=0; client.once('snapshot',()=>count++);

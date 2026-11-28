@@ -30,6 +30,11 @@ const transientReasons = new Set(['host_lagged', 'heartbeat_timeout', 'rate_limi
  */
 const transientRefusals = new Set(['auth_timeout', 'internal_error']);
 /**
+ * Back in view, a connection that still looks open must answer a ping within this time, or the client
+ * connects again: after a phone was locked a socket can look open but be dead. Every engine acks `ping`.
+ */
+const PROBE_TIMEOUT = 4000;
+/**
  * Named in `auth`: this client merges `presence` and `version` frames into `room`, so the engine
  * (0.10+) sends those instead of a full snapshot and skips a snapshot `room` already equals.
  * An older engine ignores the field and keeps sending full snapshots.
@@ -396,6 +401,20 @@ export class MiniEngine<P = Json, S = Record<string, Json>, V = Json> {
   private stopped = true;
   private retry?: ReturnType<typeof setTimeout>;
   private cooldown = 0;
+  /** A reconnect waits at least until then, also when the page comes back into view (the cooldown after `rate_limit`). */
+  #earliest = 0;
+  #listening = false;
+  /** Back in view with an open connection: the deadline of the ping that has to come back. */
+  #probe?: ReturnType<typeof setTimeout>;
+  /** Back in view, such as a phone that was unlocked: connect now instead of waiting out the backoff, or check an open connection. */
+  readonly #onVisible = (): void => {
+    if (globalThis.document?.visibilityState === 'hidden') return this.#unprobe();
+    if (this.stopped) return;
+    if (this.socket) return this.#check(this.socket);
+    if (Date.now() < this.#earliest) return;
+    clearTimeout(this.retry);
+    this.open();
+  };
 
   constructor(options: MiniEngineOptions) {
     this.options = options;
@@ -428,8 +447,39 @@ export class MiniEngine<P = Json, S = Record<string, Json>, V = Json> {
     if (!this.stopped) return this;
     this.stopped = false;
     this.attempt = 0;
+    this.#listen(true);
     this.open();
     return this;
+  }
+  #listen(on: boolean): void {
+    if (on === this.#listening) return;
+    this.#listening = on;
+    if (on) {
+      globalThis.document?.addEventListener?.('visibilitychange', this.#onVisible);
+      globalThis.addEventListener?.('pageshow', this.#onVisible);
+    } else {
+      this.#unprobe();
+      globalThis.document?.removeEventListener?.('visibilitychange', this.#onVisible);
+      globalThis.removeEventListener?.('pageshow', this.#onVisible);
+    }
+  }
+  /** A connection can look open after a phone was locked and still be dead: a ping has to come back in time. */
+  #check(socket: SocketLike): void {
+    if (this.#probe !== undefined || !this.connected || socket.readyState !== 1) return;
+    if (!this.sendRealtime({ type: 'ping', request_id: `alive-${++this.serial}` })) return;
+    this.#probe = setTimeout(() => {
+      this.#probe = undefined;
+      if (this.socket !== socket || this.stopped) return;
+      // Its close event can take a minute on a dead socket: let it go now and connect again at once.
+      socket.close();
+      this.#lost(socket);
+      this.#onVisible();
+    }, PROBE_TIMEOUT);
+  }
+  /** Something came in on the connection, or the page went out of view before the answer could come. */
+  #unprobe(): void {
+    clearTimeout(this.#probe);
+    this.#probe = undefined;
   }
   /** Explicitly reconnect; saved room state is retained until a fresh snapshot arrives. */
   resume(): this { return this.connect(); }
@@ -455,6 +505,7 @@ export class MiniEngine<P = Json, S = Record<string, Json>, V = Json> {
     };
     socket.onmessage = event => {
       if (this.socket !== socket || this.stopped) return;
+      this.#unprobe(); // Whatever comes in, also the ack of an `alive-` ping, shows the connection is alive.
       let message: Record<string, unknown>;
       try { message = JSON.parse(event.data) as Record<string, unknown>; } catch { return; }
       if (!message || typeof message !== 'object') return;
@@ -515,19 +566,23 @@ export class MiniEngine<P = Json, S = Record<string, Json>, V = Json> {
       else if (typeof message.type === 'string' && message.type.startsWith('rt.')) this.live.receive(message);
     };
     socket.onerror = () => {}; // Close drives request rejection and backoff.
-    socket.onclose = () => {
-      if (this.socket !== socket) return;
-      this.socket = undefined;
-      this.connected = false;
-      this.live.drop();
-      this.#sync.stop();
-      this.rejectPending(new MiniEngineError('Verbinding verbroken. Probeer opnieuw zodra je verbonden bent.', 'disconnected'));
-      if (this.stopped) return;
-      this.emit('status', 'reconnecting');
-      const delay = Math.max(this.cooldown, Math.min(15000, (this.options.reconnectDelay ?? 500) * 2 ** Math.min(this.attempt++, 6)));
-      this.cooldown = 0;
-      this.retry = setTimeout(() => this.open(), delay + Math.random() * delay * 0.2);
-    };
+    socket.onclose = () => this.#lost(socket);
+  }
+  /** The connection went: reject what waits, and connect again after the backoff or as soon as the page is back in view. */
+  #lost(socket: SocketLike): void {
+    if (this.socket !== socket) return;
+    this.socket = undefined;
+    this.connected = false;
+    this.#unprobe();
+    this.live.drop();
+    this.#sync.stop();
+    this.rejectPending(new MiniEngineError('Verbinding verbroken. Probeer opnieuw zodra je verbonden bent.', 'disconnected'));
+    if (this.stopped) return;
+    this.emit('status', 'reconnecting');
+    const delay = Math.max(this.cooldown, Math.min(15000, (this.options.reconnectDelay ?? 500) * 2 ** Math.min(this.attempt++, 6)));
+    this.#earliest = Date.now() + this.cooldown;
+    this.cooldown = 0;
+    this.retry = setTimeout(() => this.open(), delay + Math.random() * delay * 0.2);
   }
   /** At least once from the engine, at most once per client to the game; then confirmed, also a repeat. */
   #timerFired(fired: TimerFired): void {
@@ -597,6 +652,7 @@ export class MiniEngine<P = Json, S = Record<string, Json>, V = Json> {
     this.rejectPending(error);
     this.live.clear();
     this.#sync.release();
+    this.#listen(false);
     for (const fail of [...this.waiters]) fail(error);
     const socket = this.socket;
     this.socket = undefined;
