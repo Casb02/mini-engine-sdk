@@ -175,12 +175,14 @@ Game metadata can declare `supports_late_join: false` when its rules cannot admi
 | `lifecycle('running' / 'finished' / 'lobby')` | Host lifecycle update. |
 | `award(playerId,achievementId)` | Host of a browser-host game: grant a declared achievement (Mini Engine 0.5, see [Achievements](#achievements)). |
 | `realtime` | Ephemeral events and values (Mini Engine 0.5, see [Realtime](#realtime)). |
+| `timers` | Room timers the server keeps: `set(id,ms,data?)` and `clear(id)` for the host, `get(id)` and `remaining(id)` for everyone (Mini Engine 0.10, see [Timers and the server clock](#timers-and-the-server-clock)). |
+| `clock` | The server's clock on this device: `now()`, `remaining(deadline)`, `offset`, `rtt`, `synced` (Mini Engine 0.10). |
 | `request(type,payload={})` | Raw correlated request, resolves with ack. |
 | `close()` | Stop automatic retries, reject outstanding requests/waiters and forget realtime values. |
 
-Events: `snapshot` receives the projected room itself, `action` the attributed host-runtime action envelope, `status` one of `connecting/connected/reconnecting/disconnected`, `error` an Error with server code, `closed` the terminal reason, `throttled` `{dropped}` when the engine dropped realtime messages of this connection, and `achievement` `{player_id,achievement}` when someone in the room earns an achievement. `client.room` holds the latest snapshot and `client.connected` becomes true only after authentication produces a snapshot. Snapshot generic parameters are `MiniEngine<PublicState,Settings,PrivateState>`.
+Events: `snapshot` receives the projected room itself, `action` the attributed host-runtime action envelope, `status` one of `connecting/connected/reconnecting/disconnected`, `error` an Error with server code, `closed` the terminal reason, `throttled` `{dropped}` when the engine dropped realtime messages of this connection, `achievement` `{player_id,achievement}` when someone in the room earns an achievement, and `timer` `{id,deadline,data}` on the host when one of the room's timers ran out (Mini Engine 0.10). `client.room` holds the latest snapshot and `client.connected` becomes true only after authentication produces a snapshot. Snapshot generic parameters are `MiniEngine<PublicState,Settings,PrivateState>`.
 
-Server-runtime mutations send a fresh projected snapshot before their success ack. An ack carries correlation, not state. Presence/readiness can change without a version increment. Subscribe to snapshots instead of assuming every snapshot has a new version. Role projections determine which private fields are present.
+Server-runtime mutations send a fresh projected snapshot before their success ack. An ack carries correlation, not state. Presence, readiness and timers can change without a version increment. Subscribe to snapshots instead of assuming every snapshot has a new version. Role projections determine which private fields are present.
 
 Since SDK 0.8 the client asks for less traffic at `auth` (`features: ['presence', 'dedupe']`). Mini Engine 0.10+ then sends a small `presence` frame (`PresenceUpdate`) when only presence or readiness changed, skips a snapshot your room already equals, and sends a `version` frame (`VersionUpdate`) when only `version` changed, for example on the display when the host updated one player's private state. The SDK merges these frames into a new `client.room` and emits `snapshot` as if a full snapshot came, so game code needs no change: `room` is always the full projection for your role, `version` included, and a phone that locks no longer costs the whole room a snapshot. An older engine ignores the field and keeps sending full snapshots. Consequences: a snapshot that would be identical to `client.room` is not sent, also not before the ack of your own command (a player action in a browser-host game, or `ready()` when you were already ready), so wait for a state with `waitForSnapshot(predicate)`, not for "the next snapshot"; and an unchanged `room` no longer fires `snapshot` again.
 
@@ -281,6 +283,44 @@ Loss and ordering:
 - Realtime may lose messages under load: a slow receiver skips realtime frames and keeps its state up to date. There is no ordering relative to snapshots and acks. When order matters, as with buzzers, sort by `ts` instead of arrival.
 - Never let a realtime message be the only record of something that counts. Decide on the host (or the server), then publish the outcome in the room state.
 - Values survive reconnects: after the first snapshot of a new connection the engine sends the current values, and `onValue` handlers fire for what changed in the meantime. Values set while disconnected are not sent later. A player's values disappear when they leave or are removed; all values disappear when the room closes or expires or the engine restarts. `close()` forgets the local copy.
+
+## Timers and the server clock
+
+Needs Mini Engine 0.10. The server keeps the deadlines, so a countdown runs the same on every phone and the TV, and it does not stop when the host tab stalls, sleeps or reloads. The host sets a timer; the snapshot carries its deadline in server time; when it runs out the server marks it `fired` and tells the host.
+
+```js
+// Host, inside the queue: put the time on the question first, then open it. A host that drops out in
+// between leaves a timer for a question that is not open, which its data makes harmless.
+await client.timers.set('answer', 20_000, { question: 3 }); // the same id replaces the timer
+await publish(room, { ...game, phase: 'answering', question: 3 });
+
+// Host: time is up. Right after the snapshot that shows fired: true; once per client, confirmed by the SDK.
+client.on('timer', ({ id, data }) => enqueue(() => closeQuestion(id, data)));
+
+// Everyone: count down on the server clock, never on Date.now().
+const timer = client.room?.timers?.answer;      // { deadline, data, fired }
+const left = client.timers.remaining('answer'); // ms, 0 once it ran out, undefined without that timer
+const same = timer && client.clock.remaining(timer.deadline);
+```
+
+| Member | Behavior |
+| --- | --- |
+| `timers.set(id,ms,data=null)` | Host of a browser-host game: (re)arm a timer that runs out `ms` after the engine receives this. Resolves with the ack, after the snapshot that shows it. `ms` is rounded; 1 s to 7 days. |
+| `timers.clear(id)` | Host: remove a timer, running or fired. An unknown id still acks. |
+| `timers.get(id)` | The timer in `client.room.timers`, or `undefined`. |
+| `timers.remaining(id)` | ms left by `client.clock`; 0 once it ran out; `undefined` when the room has no such timer. |
+| `clock.now()` | Server time in ms since the Unix epoch, estimated on this device. `Date.now()` until the first measurement. A correction of the device clock under a second does not move it; a bigger jump (such as a device that slept) follows the device clock until the next measurement, which comes right away. |
+| `clock.remaining(deadline)` | ms until a server time such as `timer.deadline`; never below 0. |
+| `clock.offset` / `clock.rtt` / `clock.synced` | Server minus device clock in ms; the round trip of the measurement in use (`null` before the first); whether one arrived. |
+
+- **The snapshot is the source.** `room.timers` lists every timer by id, for every role, as `{deadline, data, fired}`; a room without timers has no `timers` field. A fired timer stays, with `fired: true`, until the host clears or replaces it or a new lobby starts.
+- **At least once, once per client.** The engine sends `timer.fired` when a timer runs out and again after the first snapshot of every new host connection until the host confirms it, so a frozen tab, a half-open connection, a replaced session or an engine restart cannot lose it. The SDK confirms it by itself (`timer.ack`) right after the `timer` event and passes each one (per id and deadline) on once per client (one `MiniEngine`, normally one page). After a reload it can come again: make the step idempotent by phase like every host step, and let the host also move on when a snapshot shows `fired: true` in a phase that still waits for it. When a reloaded host sees an open question without a timer for it, it sets the timer again.
+- **Tag a timer with `data`.** Put the question or turn it belongs to in `data` (at most 256 bytes of JSON, public to every role) and check it against your state when it fires and when you draw the countdown, so a timer from an earlier question never closes the current one.
+- **Limits.** Only the host of a browser-host game sets timers; players, the display and server-runtime rooms get `forbidden`. Ids are 1–64 of `A–Z a–z 0–9 _ . : -`. At most 16 timers per room, fired ones included; when the room is full, a new id pushes out the confirmed fired timer that ran out first (never one the host did not confirm), otherwise the command fails with `timer_limit`. Timers count toward the normal command budget; the engine's HTTP routes for timers allow 60 per minute per address.
+- **Rounds and restarts.** `lifecycle('lobby')` clears every timer; `running` and `finished` keep them. `realtime.reset()` does not touch them. Deadlines survive an engine restart; one that ran out while the engine was down fires right after loading. A running timer keeps its room alive, but at most 72 hours after the room's last activity: the room expires twelve hours after its last activity or after the deadline of its last timer, whichever is later, and never more than 72 hours after its last activity. A command or a connected page counts as activity, so a turn of up to three days works while every phone is locked.
+- **Versions.** Timers never change `room.version`, so they never conflict with `setState`. Do not drop snapshots whose version did not change.
+
+The clock measures nothing until a game uses it: reading `client.clock` in any way, or a snapshot with a timer, starts it. It then sends five pings right after each connection and one every 30 seconds. Each ping's ack carries the server time `ts`; the offset is `ts − (sent + rtt / 2)`, and the measurement with the lowest round trip of the last eight on that connection wins. Its error is at most `clock.rtt / 2`: typically 5–50 ms on wifi or 4G, under a millisecond on the same computer. The offset is kept against the device's monotonic clock, so a small correction of the device clock does not move `clock.now()`. When the wall clock and the monotonic clock drift more than a second apart since the best measurement, one of them jumped, most often because the device slept: `clock.now()` then follows the wall clock and the clock measures again right away, as it also does when the page becomes visible again (`visibilitychange`, `pageshow`). A new measurement that cannot be true together with the best one starts the window over, and a ping slower than five seconds does not count. Clock pings are not pending commands and never produce `error` events. Against an engine before 0.10 the acks have no `ts`: then `clock.synced` stays `false` and `clock.now()` is `Date.now()`.
 
 ## Achievements
 

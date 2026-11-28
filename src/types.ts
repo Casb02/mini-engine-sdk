@@ -35,6 +35,47 @@ export interface Snapshot<PublicState = Json, Settings = Record<string, Json>, P
   host_player_id?: string | null;
   you: { role: Role; player_id?: string | null };
   host_state?: Json; player_states?: Record<string, Json>; private_state?: PrivateState;
+  /** Engine 0.10+: the room's timers by id, for every role. Absent when the room has none. */
+  timers?: Record<string, RoomTimer>;
+}
+/** A room timer the host set (engine 0.10+). It belongs to the room, not to a connection, and survives an engine restart. */
+export interface RoomTimer {
+  /** When it runs out, in server time: ms since the Unix epoch. Count down with `client.clock`, not `Date.now()`. */
+  deadline: number;
+  /** What the host passed to `timers.set`, or `null`. Every role sees it: no secrets. */
+  data: Json;
+  /** The deadline passed on the server. The timer stays, with this flag, until the host clears or replaces it or a new lobby starts. */
+  fired: boolean;
+}
+/**
+ * The `timer` event, host only: a timer ran out. It comes right after the snapshot in which the timer has `fired: true`; a host that
+ * was away gets it after its first snapshot on return. The engine sends it until the SDK confirms it (the SDK does that by itself),
+ * and the SDK passes each one on once per client. After a reload it can come again: make the step idempotent.
+ */
+export interface TimerFired { id: string; deadline: number; data: Json }
+/** Server time on this device, measured with pings (engine 0.10+). Measuring starts the first time you use `client.clock` or a snapshot carries a timer. */
+export interface Clock {
+  /** Server time in ms since the Unix epoch; `Date.now()` until the first measurement. Off by at most `rtt / 2`; a correction of this device's clock under a second does not move it. */
+  now(): number;
+  /** ms left until a server time such as a timer's `deadline`; never below 0. */
+  remaining(deadline: number): number;
+  /** Server clock minus this device's clock, in ms; 0 before the first measurement. */
+  readonly offset: number;
+  /** Round trip of the measurement in use, in ms; `null` before the first one. */
+  readonly rtt: number | null;
+  /** Whether at least one measurement arrived. An engine before 0.10 sends none: then `now()` stays `Date.now()`. */
+  readonly synced: boolean;
+}
+/** Room timers (engine 0.10+). Only the host of a browser-host game sets and clears them; every role reads them. */
+export interface Timers {
+  /** (Re)arm a timer: it runs out `ms` after the engine receives this (1 s to 7 days). Setting an id again replaces it. At most 16 per room; ids are 1–64 of `A–Z a–z 0–9 _ . : -`; `data` is at most 256 bytes of JSON. */
+  set(id: string, ms: number, data?: Json): Promise<Ack>;
+  /** Remove a timer, running or fired. An unknown id still acks. */
+  clear(id: string): Promise<Ack>;
+  /** The timer in the latest snapshot. */
+  get(id: string): RoomTimer | undefined;
+  /** ms left by the server clock: 0 once it ran out, `undefined` when the room has no such timer. */
+  remaining(id: string): number | undefined;
 }
 /** What `roomInfo()` shows before joining: no players, no state. */
 export interface RoomInfo {
@@ -179,7 +220,11 @@ export interface AccountAchievement {
 }
 /** Broadcast to the whole room when a player earns an achievement for the first time. Not versioned, not in the snapshot. */
 export interface AchievementEarned { player_id: string; achievement: AchievementDefinition }
-export interface Ack { type: 'ack'; request_id?: string }
+export interface Ack {
+  type: 'ack'; request_id?: string;
+  /** Engine 0.10+, on the ack of a `ping` only: the server time it was sent, in ms since the Unix epoch. */
+  ts?: number;
+}
 /**
  * Mini Engine 0.10+, to a client that names `presence` at auth (the SDK does): only presence or readiness changed.
  * It replaces `host_connected` and, for each listed player, `connected` and `ready` in your copy of the room; the SDK merges it and emits `snapshot`.

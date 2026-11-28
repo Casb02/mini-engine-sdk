@@ -1,4 +1,4 @@
-import { ApiClient, MiniEngine, type Account, type AccountAchievement, type AchievementEarned, type Ack, type GameInfo, type Manifest, type MediaItem, type MediaList, type MediaRequest, type MediaUpload, type ActionPayloads, type Json, type JsonCompatible, type PresenceUpdate, type VersionUpdate, type Realtime, type RealtimeFrom, type RoomSet, type SavedSet, type SetKind, type SetSchema, type SetSummary, type Snapshot } from '@casb02/mini-engine-sdk';
+import { ApiClient, MiniEngine, type Account, type AccountAchievement, type AchievementEarned, type Ack, type GameInfo, type Manifest, type MediaItem, type MediaList, type MediaRequest, type MediaUpload, type ActionPayloads, type Json, type JsonCompatible, type Realtime, type RealtimeFrom, type RoomSet, type SavedSet, type SetKind, type SetSchema, type SetSummary, type Snapshot, type Clock, type RoomTimer, type TimerFired, type Timers, type PresenceUpdate, type VersionUpdate } from '@casb02/mini-engine-sdk';
 const api = new ApiClient({ baseUrl: 'http://localhost:3000', accountToken: 'secret' });
 void api.createRoom({ game_id: 'vote', config: { host_mode: 'moderator' } });
 // 0.5.2: the creating device is the TV and has no seat.
@@ -205,6 +205,29 @@ void api.requestMediaSpace();
 void api.requestMediaSpace({ message: 500 });
 const removed: Promise<null> = api.deleteMedia('0123456789abcdef0123456789abcdef');
 void removed;
+// Engine 0.10: room timers and the server clock.
+const clock: Clock = client.clock;
+const serverNow: number = clock.now();
+const left: number = clock.remaining(serverNow + 1000);
+const accuracy: number | null = clock.rtt === null ? null : clock.rtt / 2;
+const synced: boolean = clock.synced;
+void left; void accuracy; void synced; void clock.offset;
+const timers: Timers = client.timers;
+void timers.set('answer', 20_000, { question: 3 }).then((ack: Ack) => { const ts: number | undefined = ack.ts; void ts; });
+void timers.set('turn', 60_000);
+void timers.clear('answer');
+const timer: RoomTimer | undefined = client.room?.timers?.answer ?? timers.get('answer');
+if (timer) { const deadline: number = timer.deadline; const fired: boolean = timer.fired; const data: Json = timer.data; void deadline; void fired; void data; }
+const remaining: number | undefined = timers.remaining('answer');
+void remaining;
+const offTimer = client.on('timer', (fired: TimerFired) => { const id: string = fired.id; const at: number = fired.deadline; void id; void at; });
+offTimer();
+// @ts-expect-error timer data must be JSON
+void timers.set('answer', 1000, () => 1);
+// @ts-expect-error the deadline is set by the server
+void timers.set('answer', { deadline: 1 });
+// @ts-expect-error the clock is read-only
+client.clock.offset = 5;
 // Engine 0.10+: the small frames the client merges into `room` itself.
 const presence: PresenceUpdate = { type: 'presence', host_connected: true, players: [{ id: 'p1', connected: false, ready: true }] };
 const versionOnly: VersionUpdate = { type: 'version', version: 4 };
