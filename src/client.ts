@@ -1,5 +1,5 @@
 import { endpoint, MiniEngineError, normalizeCode } from './api.js';
-import type { AchievementEarned, Ack, ActionEnvelope, ConnectionStatus, Json, Lifecycle, MutableRoomConfig, Realtime, RealtimeEmitOptions, RealtimeEventHandler, RealtimeFrom, RealtimeThrottled, RealtimeValueHandler, Snapshot, StateUpdate } from './types.js';
+import type { AchievementEarned, Ack, ActionEnvelope, Clock, ConnectionStatus, Json, Lifecycle, MutableRoomConfig, Realtime, RealtimeEmitOptions, RealtimeEventHandler, RealtimeFrom, RealtimeThrottled, RealtimeValueHandler, RoomTimer, Snapshot, StateUpdate, TimerFired, Timers } from './types.js';
 
 export interface SocketLike {
   readonly readyState: number;
@@ -19,7 +19,7 @@ export interface MiniEngineOptions {
 interface Pending { resolve: (ack: Ack) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }
 interface Events<P, S, V> {
   snapshot: Snapshot<P, S, V>; action: ActionEnvelope; status: ConnectionStatus; error: Error; closed: string; throttled: RealtimeThrottled;
-  achievement: AchievementEarned;
+  achievement: AchievementEarned; timer: TimerFired;
 }
 export interface WaitOptions { timeout?: number; signal?: AbortSignal }
 const transientReasons = new Set(['host_lagged', 'heartbeat_timeout', 'rate_limit', 'server_shutdown']);
@@ -174,6 +174,103 @@ class RealtimeChannel implements Realtime {
     this.values = new Map();
   }
 }
+/** Pings measured per connection before settling down, the window of samples kept, and the pause between pings after that. */
+const CLOCK_BURST = 5;
+const CLOCK_WINDOW = 8;
+const CLOCK_INTERVAL = 30000;
+/** Two honest samples agree within half their round trips; this covers clock drift and whole-ms `ts` on top. */
+const CLOCK_SLACK = 25;
+const monotonic = (): number => globalThis.performance?.now?.() ?? Date.now();
+interface ClockLink { send(frame: Record<string, Json>): boolean; connected(): boolean }
+/**
+ * Estimates the server clock from the `ts` on ping acks, NTP-style: offset = ts − (sent + rtt / 2).
+ * Offsets are kept against this device's monotonic clock, so a step of the wall clock (NTP, a user
+ * changing the time) does not move `now()`. The sample with the lowest round trip wins, because its
+ * error (at most rtt / 2) is smallest. A sample that cannot be true together with the best one means a
+ * clock moved (such as a device that slept): then the window starts over from that sample. Samples
+ * also restart with every connection.
+ */
+class ServerClock implements Clock {
+  /** Wall time at monotonic zero, fixed when the client is made. */
+  private readonly origin = Date.now() - monotonic();
+  private best: { offset: number; rtt: number } | null = null;
+  private wanted = false;
+  private samples: { offset: number; rtt: number }[] = [];
+  private count = 0;
+  private serial = 0;
+  private outstanding?: { id: string; mono: number };
+  private timer?: ReturnType<typeof setTimeout>;
+  constructor(private readonly link: ClockLink) {}
+  private base(): number { return this.origin + monotonic(); }
+  // Reading the clock in any way starts the measurement.
+  get offset(): number { this.want(); return this.best ? Math.round(this.base() + this.best.offset - Date.now()) || 0 : 0; }
+  get rtt(): number | null { this.want(); return this.best?.rtt ?? null; }
+  get synced(): boolean { return this.rtt !== null; }
+  now(): number { this.want(); return this.best ? Math.round(this.base() + this.best.offset) : Date.now(); }
+  remaining(deadline: number): number { return Math.max(0, deadline - this.now()); }
+  /** Start measuring now or at the next connection; nothing is sent before a game needs the clock. */
+  want(): void {
+    if (this.wanted) return;
+    this.wanted = true;
+    if (this.link.connected()) this.ping();
+  }
+  connected(): void {
+    this.stop();
+    this.samples = [];
+    this.count = 0;
+    if (this.wanted) this.ping();
+  }
+  stop(): void {
+    clearTimeout(this.timer);
+    this.timer = undefined;
+    this.outstanding = undefined;
+  }
+  /** Handles the ack or error of one of its own pings; returns false for anything else. */
+  receive(message: Record<string, unknown>): boolean {
+    if ((message.type !== 'ack' && message.type !== 'error') || typeof message.request_id !== 'string' || !message.request_id.startsWith('clock-')) return false;
+    const sent = this.outstanding;
+    if (!sent || sent.id !== message.request_id) return true;
+    this.outstanding = undefined;
+    const ts = Number(message.ts);
+    if (message.type !== 'ack') this.later(CLOCK_INTERVAL);
+    else if (!Number.isFinite(ts) || ts <= 0) return true; // An engine before 0.10: no server time to sync to.
+    else {
+      const rtt = Math.max(0, monotonic() - sent.mono);
+      const sample = { offset: ts - (this.origin + sent.mono + rtt / 2), rtt };
+      const best = this.best;
+      if (best && this.samples.length && Math.abs(sample.offset - best.offset) > (sample.rtt + best.rtt) / 2 + CLOCK_SLACK) this.samples = [];
+      this.samples.push(sample);
+      if (this.samples.length > CLOCK_WINDOW) this.samples.shift();
+      this.best = this.samples.reduce((a, b) => (b.rtt < a.rtt ? b : a));
+      this.later(++this.count < CLOCK_BURST ? 0 : CLOCK_INTERVAL);
+    }
+    return true;
+  }
+  private later(wait: number): void {
+    clearTimeout(this.timer);
+    this.timer = wait ? setTimeout(() => this.ping(), wait) : undefined;
+    if (!wait) this.ping();
+  }
+  private ping(): void {
+    if (this.outstanding || !this.link.connected()) return;
+    const id = `clock-${++this.serial}`;
+    const sent = { id, mono: monotonic() };
+    if (this.link.send({ type: 'ping', request_id: id })) this.outstanding = sent;
+  }
+}
+class RoomTimers implements Timers {
+  constructor(private readonly host: { request(type: string, payload: Record<string, unknown>): Promise<Ack>; timer(id: string): RoomTimer | undefined; readonly clock: Clock }) {}
+  set(id: string, ms: number, data: Json = null): Promise<Ack> {
+    if (!Number.isFinite(ms)) return Promise.reject(new MiniEngineError('ms must be a finite number.', 'invalid_request'));
+    return this.host.request('timer.set', { id, ms: Math.round(ms), data });
+  }
+  clear(id: string): Promise<Ack> { return this.host.request('timer.clear', { id }); }
+  get(id: string): RoomTimer | undefined { return this.host.timer(id); }
+  remaining(id: string): number | undefined {
+    const timer = this.host.timer(id);
+    return timer ? this.host.clock.remaining(timer.deadline) : undefined;
+  }
+}
 function listen<F>(map: Map<string, Set<F>>, name: string, fn: F): () => void {
   if (!map.has(name)) map.set(name, new Set());
   map.get(name)!.add(fn);
@@ -192,7 +289,15 @@ export class MiniEngine<P = Json, S = Record<string, Json>, V = Json> {
   readonly pending = new Map<string, Pending>();
   /** Ephemeral events and values for this room. */
   readonly realtime: Realtime;
+  /** Room timers: the host sets them, every role counts down to them (engine 0.10+). */
+  readonly timers: Timers;
+  /** The server's clock on this device (engine 0.10+). Reading it starts the measurement: a few pings per connection, then one every 30 s. */
+  readonly clock: Clock;
   private readonly live: RealtimeChannel;
+  // True private fields: a game may put properties of its own on the client, such as `client.fired`.
+  readonly #sync: ServerClock;
+  /** `timer.fired` this page already passed on, as `id`␀`deadline`: the engine repeats one until it is confirmed. */
+  readonly #fired = new Set<string>();
   private readonly options: MiniEngineOptions;
   private readonly listeners = new Map<string, Set<(value: never) => void>>();
   private readonly waiters = new Set<(error: Error) => void>();
@@ -212,6 +317,9 @@ export class MiniEngine<P = Json, S = Record<string, Json>, V = Json> {
       self: () => this.connected && this.room ? { role: this.room.you.role, player_id: this.room.you.player_id ?? null } : null,
     }, Math.max(0, options.realtime?.setInterval ?? 33));
     this.realtime = this.live;
+    this.#sync = new ServerClock({ send: frame => this.sendRealtime(frame), connected: () => this.connected && this.socket?.readyState === 1 });
+    this.clock = this.#sync;
+    this.timers = new RoomTimers({ request: (type, payload) => this.request(type, payload), timer: id => { const timers = this.room?.timers; return timers && Object.hasOwn(timers, id) ? timers[id] : undefined; }, clock: this.#sync });
   }
   on<K extends keyof Events<P, S, V>>(type: K, fn: (value: Events<P, S, V>[K]) => void): () => void {
     if (!this.listeners.has(type)) this.listeners.set(type, new Set());
@@ -261,11 +369,16 @@ export class MiniEngine<P = Json, S = Record<string, Json>, V = Json> {
       let message: Record<string, unknown>;
       try { message = JSON.parse(event.data) as Record<string, unknown>; } catch { return; }
       if (!message || typeof message !== 'object') return;
+      if (this.#sync.receive(message)) return;
+      // The answer to our own timer.ack: nothing for the game.
+      if ((message.type === 'ack' || message.type === 'error') && typeof message.request_id === 'string' && message.request_id.startsWith('timer-')) return;
       if (message.type === 'snapshot' && message.room && typeof message.room === 'object') {
         this.room = message.room as Snapshot<P, S, V>;
         const wasConnected = this.connected;
         this.connected = true;
         this.attempt = 0;
+        if (!wasConnected) this.#sync.connected();
+        if (this.room.timers && Object.keys(this.room.timers).length) this.#sync.want();
         if (!wasConnected) this.emit('status', 'connected');
         this.emit('snapshot', this.room);
       } else if (message.type === 'ack') {
@@ -296,6 +409,7 @@ export class MiniEngine<P = Json, S = Record<string, Json>, V = Json> {
           this.emit('closed', reason);
         }
       } else if (message.type === 'action') this.emit('action', message as unknown as ActionEnvelope);
+      else if (message.type === 'timer.fired') this.#timerFired({ id: String(message.id), deadline: Number(message.deadline) || 0, data: (message.data ?? null) as Json });
       else if (message.type === 'rt.throttled') this.emit('throttled', { dropped: Number(message.dropped) || 0 });
       else if (message.type === 'achievement' && message.achievement && typeof message.achievement === 'object') {
         this.emit('achievement', { player_id: String(message.player_id), achievement: message.achievement as AchievementEarned['achievement'] });
@@ -308,6 +422,7 @@ export class MiniEngine<P = Json, S = Record<string, Json>, V = Json> {
       this.socket = undefined;
       this.connected = false;
       this.live.drop();
+      this.#sync.stop();
       this.rejectPending(new MiniEngineError('Verbinding verbroken. Probeer opnieuw zodra je verbonden bent.', 'disconnected'));
       if (this.stopped) return;
       this.emit('status', 'reconnecting');
@@ -315,6 +430,19 @@ export class MiniEngine<P = Json, S = Record<string, Json>, V = Json> {
       this.cooldown = 0;
       this.retry = setTimeout(() => this.open(), delay + Math.random() * delay * 0.2);
     };
+  }
+  /** At least once from the engine, at most once per page to the game; then confirmed, also a repeat. */
+  #timerFired(fired: TimerFired): void {
+    const key = `${fired.id}\u0000${fired.deadline}`;
+    if (!this.#fired.has(key)) {
+      this.#fired.add(key);
+      if (this.#fired.size > 1024) {
+        const oldest = this.#fired.values().next().value;
+        if (oldest !== undefined) this.#fired.delete(oldest);
+      }
+      this.emit('timer', fired);
+    }
+    this.sendRealtime({ type: 'timer.ack', id: fired.id, deadline: fired.deadline, request_id: `timer-${++this.serial}` });
   }
   private rejectPending(error: Error): void {
     for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.reject(error); }
@@ -370,6 +498,7 @@ export class MiniEngine<P = Json, S = Record<string, Json>, V = Json> {
     const error = new MiniEngineError('Verbinding gesloten.', 'closed');
     this.rejectPending(error);
     this.live.clear();
+    this.#sync.stop();
     for (const fail of [...this.waiters]) fail(error);
     const socket = this.socket;
     this.socket = undefined;
