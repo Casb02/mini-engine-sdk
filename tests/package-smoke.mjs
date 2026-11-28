@@ -26,6 +26,10 @@ try {
   const quiz = JSON.parse(await readFile(join(directory, 'packed-quiz/manifest.json'), 'utf8'));
   if (quiz.set_kinds?.[0]?.id !== 'questions') throw new Error('Packed CLI did not generate the quiz template');
   await readFile(join(directory, 'packed-quiz/assets/ui/fonts/dm-sans.woff2'));
+  // The defineGame template carries a copy of the SDK for its tests, and they pass from the installed package.
+  run(npm, ['exec', '--offline', '--', 'create-mini-game', 'packed-rules', '--template', 'quiz-regels']);
+  run(process.execPath, ['--test', 'tests/logic.test.mjs'], join(directory, 'packed-rules'));
+  run(process.execPath, ['--input-type=module', '-e', "import { defineGame, runGame, testGame, GameRejection } from '@casb02/mini-engine-sdk'; if (![defineGame, runGame, testGame, GameRejection].every(item => typeof item === 'function')) throw Error('bad game exports');"]);
   await writeFile(join(directory, 'consumer.ts'), "import { MiniEngine, type Snapshot } from '@casb02/mini-engine-sdk'; const engine = new MiniEngine<{votes:number}, {prompt:string}>({code:'ABCDEF',token:'secret'}); engine.on('snapshot', room => { const prompt: string = room.settings.prompt; void prompt; }); void engine; let snapshot: Snapshot | null = null; void snapshot;\n");
   run(process.execPath, [join(root, 'node_modules/typescript/bin/tsc'), '--strict', '--noEmit', '--target', 'es2022', '--module', 'nodenext', '--moduleResolution', 'nodenext', 'consumer.ts']);
   console.log('Packed artifact installed without scripts; ESM exports, declarations and installed CLI work.');

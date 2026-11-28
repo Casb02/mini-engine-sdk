@@ -70,7 +70,7 @@ for (const name of Object.keys(TEMPLATES)) {
 
 test('every template has the same words in Dutch and English', () => {
   for (const template of Object.values(TEMPLATES)) assert.deepEqual(Object.keys(template.texts.nl).sort(), Object.keys(template.texts.en).sort(), template.name);
-  assert.deepEqual(templateList('nl').map(template => template.name), ['stemmen', 'quiz', 'buzzer', 'beurten', 'leeg']);
+  assert.deepEqual(templateList('nl').map(template => template.name), ['stemmen', 'quiz', 'buzzer', 'beurten', 'leeg', 'quiz-regels']);
 });
 
 test('options: defaults, players, host modes and refusals', () => {
