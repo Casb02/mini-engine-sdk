@@ -330,6 +330,92 @@ test('back in view, an open connection has to answer a ping within 4 s, or the c
   } finally { page.restore(); }
 });
 
+test('on a slow but living link the ping gets three measured round trips, at least 4 s and at most 15 s', async t => {
+  t.mock.timers.enable({ apis:['setTimeout','Date'], now:1_000_000 });
+  t.mock.method(performance, 'now', () => Date.now());
+  const page = fakePage();
+  const pings = socket => socket.sent.filter(message => message.type === 'ping');
+  // Each direction takes 2.2 s, as in a slow-link proxy: a round trip is 4.4 s, more than the 4 s floor.
+  const slow = (socket, message) => setTimeout(() => socket.receive(message), 4400);
+  try {
+    const client = new MiniEngine({ code:'ABCDEF', token:'secret', WebSocket:Socket, baseUrl:'https://party.test', requestTimeout:60_000 }).connect();
+    let socket = Socket.sockets.at(-1); socket.open();
+    slow(socket, { type:'snapshot', room:snapshot(2) });
+    t.mock.timers.tick(4400);
+    assert.equal(client.connected, true, 'auth to the first snapshot: 4.4 s, the first round trip measured');
+    const pending = client.action('vote');
+    page.hide();
+    page.show();
+    slow(socket, { type:'ack', request_id:pings(socket).at(-1).request_id, ts:Date.now() });
+    t.mock.timers.tick(4400);
+    t.mock.timers.tick(20_000);
+    assert.equal(Socket.sockets.at(-1), socket, 'answered after 4.4 s, within 13.2 s: the healthy socket stays');
+    socket.receive({ type:'ack', request_id:socket.sent.find(message => message.type === 'action').request_id });
+    await pending;
+
+    page.hide();
+    page.show();
+    t.mock.timers.tick(13_199);
+    assert.equal(Socket.sockets.at(-1), socket, 'no answer: still waiting at 13.2 s minus 1 ms');
+    t.mock.timers.tick(1);
+    assert.notEqual(Socket.sockets.at(-1), socket, 'then a new socket');
+
+    socket = Socket.sockets.at(-1); socket.open();
+    setTimeout(() => socket.receive({ type:'snapshot', room:snapshot(3) }), 9000);
+    t.mock.timers.tick(9000);
+    page.hide();
+    page.show();
+    t.mock.timers.tick(14_999);
+    assert.equal(Socket.sockets.at(-1), socket, 'three times 9 s is more than 15 s: the limit counts');
+    t.mock.timers.tick(1);
+    assert.notEqual(Socket.sockets.at(-1), socket);
+
+    // A round trip of the clock counts too.
+    socket = Socket.sockets.at(-1); socket.open();
+    socket.receive({ type:'snapshot', room:snapshot(4) });
+    void client.clock.now();
+    t.mock.timers.tick(3000);
+    socket.receive({ type:'ack', request_id:pings(socket).find(ping => ping.request_id.startsWith('clock-')).request_id, ts:Date.now() });
+    page.hide();
+    page.show();
+    t.mock.timers.tick(8999);
+    assert.equal(Socket.sockets.at(-1), socket, 'a clock ping of 3 s: the probe waits 9 s');
+    t.mock.timers.tick(1);
+    assert.notEqual(Socket.sockets.at(-1), socket);
+    client.close();
+  } finally { page.restore(); }
+});
+
+test('five transient refusals in a row are one error for the game; retrying goes on and a connection starts the count again', t => {
+  t.mock.timers.enable({ apis:['setTimeout','Date'], now:1_000_000 });
+  const client = new MiniEngine({ code:'ABCDEF', token:'secret', WebSocket:Socket, baseUrl:'https://party.test', reconnectDelay:1 });
+  const errors = [], statuses = [];
+  client.on('error', error => errors.push([error.code, error.message]));
+  client.on('status', status => statuses.push(status));
+  client.connect();
+  const refuse = code => {
+    const socket = Socket.sockets.at(-1); socket.open();
+    socket.receive({ type:'error', request_id:null, error:{ code, message:'Authenticeer binnen vijf seconden.' } });
+    t.mock.timers.tick(20_000);
+    assert.notEqual(Socket.sockets.at(-1), socket, 'and it tries again');
+  };
+  for (const code of ['auth_timeout','internal_error','auth_timeout','auth_timeout']) refuse(code);
+  assert.deepEqual(errors, [], 'four: nothing yet');
+  refuse('auth_timeout');
+  assert.deepEqual(errors, [['auth_timeout','Authenticeer binnen vijf seconden.']], 'the fifth: one error, with the code');
+  for (let i = 0; i < 5; i++) refuse('auth_timeout');
+  assert.equal(errors.length, 1, 'once');
+  const socket = Socket.sockets.at(-1); socket.open();
+  socket.receive({ type:'snapshot', room:snapshot(2) });
+  socket.close();
+  t.mock.timers.tick(20_000);
+  for (let i = 0; i < 5; i++) refuse('auth_timeout');
+  assert.equal(errors.length, 2, 'after a connection the count starts again');
+  assert.equal(statuses.filter(status => status === 'reconnecting').length, 16, 'one reconnecting per new socket');
+  assert.equal(statuses.filter(status => status === 'connecting').length, 1);
+  client.close();
+});
+
 test('once removes itself, waits can time out/abort/close and ready is correlated', async () => {
   const {client,socket}=attach({requestTimeout:5});
   let count=0; client.once('snapshot',()=>count++);

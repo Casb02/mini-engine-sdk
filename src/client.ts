@@ -30,10 +30,14 @@ const transientReasons = new Set(['host_lagged', 'heartbeat_timeout', 'rate_limi
  */
 const transientRefusals = new Set(['auth_timeout', 'internal_error']);
 /**
- * Back in view, a connection that still looks open must answer a ping within this time, or the client
- * connects again: after a phone was locked a socket can look open but be dead. Every engine acks `ping`.
+ * Back in view, a connection that still looks open must answer a ping in time, or the client connects
+ * again: after a phone was locked a socket can look open but be dead. Every engine acks `ping`. The time
+ * is three round trips as last measured on the connection, at least 4 s (a radio waking up) and at most 15 s.
  */
 const PROBE_TIMEOUT = 4000;
+const PROBE_MAX = 15000;
+/** Transient refusals in a row after which the game hears of them, once, as `error`; retrying goes on. */
+const REFUSALS_REPORTED = 5;
 /**
  * Named in `auth`: this client merges `presence` and `version` frames into `room`, so the engine
  * (0.10+) sends those instead of a full snapshot and skips a snapshot `room` already equals.
@@ -202,7 +206,7 @@ const CLOCK_JUMP = 1000;
 /** A ping slower than this says too little about the server's time to use. */
 const CLOCK_SLOW = 5000;
 const monotonic = (): number => globalThis.performance?.now?.() ?? Date.now();
-interface ClockLink { send(frame: Record<string, Json>): boolean; connected(): boolean }
+interface ClockLink { send(frame: Record<string, Json>): boolean; connected(): boolean; measured?(rtt: number): void }
 interface ClockSample { offset: number; rtt: number; wall: number; mono: number }
 /**
  * Estimates the server clock from the `ts` on ping acks, NTP-style: offset = ts − (sent + rtt / 2).
@@ -299,6 +303,7 @@ class ServerClock implements Clock {
     const sent = this.outstanding;
     if (!sent || sent.id !== message.request_id) return true;
     this.outstanding = undefined;
+    if (message.type === 'ack') this.link.measured?.(Math.max(0, monotonic() - sent.mono));
     const ts = Number(message.ts);
     if (message.type !== 'ack') this.later(CLOCK_INTERVAL);
     else if (!Number.isFinite(ts) || ts <= 0) return true; // An engine before 0.10: no server time to sync to.
@@ -404,8 +409,14 @@ export class MiniEngine<P = Json, S = Record<string, Json>, V = Json> {
   /** A reconnect waits at least until then, also when the page comes back into view (the cooldown after `rate_limit`). */
   #earliest = 0;
   #listening = false;
-  /** Back in view with an open connection: the deadline of the ping that has to come back. */
+  /** Back in view with an open connection: the deadline of the ping that has to come back, and that ping. */
   #probe?: ReturnType<typeof setTimeout>;
+  #probing?: { id: string; mono: number };
+  /** The last round trip measured on the connection: `auth` to the first snapshot, a clock ping or a probe. */
+  #rtt?: number;
+  #authSent?: number;
+  /** Transient refusals since the last connection that got its snapshot. */
+  #refusals = 0;
   /** Back in view, such as a phone that was unlocked: connect now instead of waiting out the backoff, or check an open connection. */
   readonly #onVisible = (): void => {
     if (globalThis.document?.visibilityState === 'hidden') return this.#unprobe();
@@ -425,7 +436,7 @@ export class MiniEngine<P = Json, S = Record<string, Json>, V = Json> {
       self: () => this.connected && this.room ? { role: this.room.you.role, player_id: this.room.you.player_id ?? null } : null,
     }, Math.max(0, options.realtime?.setInterval ?? 33));
     this.realtime = this.live;
-    this.#sync = new ServerClock({ send: frame => this.sendRealtime(frame), connected: () => this.connected && this.socket?.readyState === 1 });
+    this.#sync = new ServerClock({ send: frame => this.sendRealtime(frame), connected: () => this.connected && this.socket?.readyState === 1, measured: rtt => { this.#rtt = rtt; } });
     this.clock = this.#sync;
     this.timers = new RoomTimers({ request: (type, payload) => this.request(type, payload), timer: id => { const timers = this.room?.timers; return timers && Object.hasOwn(timers, id) ? timers[id] : undefined; }, clock: this.#sync });
   }
@@ -466,7 +477,10 @@ export class MiniEngine<P = Json, S = Record<string, Json>, V = Json> {
   /** A connection can look open after a phone was locked and still be dead: a ping has to come back in time. */
   #check(socket: SocketLike): void {
     if (this.#probe !== undefined || !this.connected || socket.readyState !== 1) return;
-    if (!this.sendRealtime({ type: 'ping', request_id: `alive-${++this.serial}` })) return;
+    const id = `alive-${++this.serial}`;
+    if (!this.sendRealtime({ type: 'ping', request_id: id })) return;
+    this.#probing = { id, mono: monotonic() };
+    const wait = Math.min(PROBE_MAX, Math.max(PROBE_TIMEOUT, 3 * (this.#rtt ?? 0)));
     this.#probe = setTimeout(() => {
       this.#probe = undefined;
       if (this.socket !== socket || this.stopped) return;
@@ -474,18 +488,25 @@ export class MiniEngine<P = Json, S = Record<string, Json>, V = Json> {
       socket.close();
       this.#lost(socket);
       this.#onVisible();
-    }, PROBE_TIMEOUT);
+    }, wait);
   }
   /** Something came in on the connection, or the page went out of view before the answer could come. */
   #unprobe(): void {
     clearTimeout(this.#probe);
     this.#probe = undefined;
   }
+  /** The ack of an `alive-` ping: a round trip measured on this connection. Nothing for the game. */
+  #probed(message: Record<string, unknown>): boolean {
+    if (message.type !== 'ack' || typeof message.request_id !== 'string' || !message.request_id.startsWith('alive-')) return false;
+    if (message.request_id === this.#probing?.id) this.#rtt = monotonic() - this.#probing.mono;
+    this.#probing = undefined;
+    return true;
+  }
   /** Explicitly reconnect; saved room state is retained until a fresh snapshot arrives. */
   resume(): this { return this.connect(); }
   private open(): void {
     if (this.stopped) return;
-    this.emit('status', this.attempt ? 'reconnecting' : 'connecting');
+    if (!this.attempt) this.emit('status', 'connecting');
     let socket: SocketLike;
     try {
       const base = this.options.baseUrl || globalThis.location?.origin || (globalThis.location?.host ? `${globalThis.location.protocol}//${globalThis.location.host}` : '');
@@ -501,7 +522,9 @@ export class MiniEngine<P = Json, S = Record<string, Json>, V = Json> {
     }
     this.socket = socket;
     socket.onopen = () => {
-      if (this.socket === socket && !this.stopped) socket.send(JSON.stringify({ type: 'auth', token: this.token, features }));
+      if (this.socket !== socket || this.stopped) return;
+      this.#authSent = monotonic();
+      socket.send(JSON.stringify({ type: 'auth', token: this.token, features }));
     };
     socket.onmessage = event => {
       if (this.socket !== socket || this.stopped) return;
@@ -509,7 +532,7 @@ export class MiniEngine<P = Json, S = Record<string, Json>, V = Json> {
       let message: Record<string, unknown>;
       try { message = JSON.parse(event.data) as Record<string, unknown>; } catch { return; }
       if (!message || typeof message !== 'object') return;
-      if (this.#sync.receive(message)) return;
+      if (this.#sync.receive(message) || this.#probed(message)) return;
       // The answer to our own timer.ack: nothing for the game.
       if ((message.type === 'ack' || message.type === 'error') && typeof message.request_id === 'string' && message.request_id.startsWith('timer-')) return;
       if (message.type === 'snapshot' && message.room && typeof message.room === 'object') {
@@ -517,7 +540,11 @@ export class MiniEngine<P = Json, S = Record<string, Json>, V = Json> {
         const wasConnected = this.connected;
         this.connected = true;
         this.attempt = 0;
-        if (!wasConnected) this.#sync.connected();
+        if (!wasConnected) {
+          if (this.#authSent !== undefined) this.#rtt = monotonic() - this.#authSent;
+          this.#refusals = 0;
+          this.#sync.connected();
+        }
         if (this.room.timers && Object.keys(this.room.timers).length) this.#sync.want();
         if (!wasConnected) this.emit('status', 'connected');
         this.emit('snapshot', this.room);
@@ -535,7 +562,11 @@ export class MiniEngine<P = Json, S = Record<string, Json>, V = Json> {
           pending.resolve(message as unknown as Ack);
         }
       } else if (message.type === 'error' && !this.connected && !message.request_id && transientRefusals.has(String((message.error as { code?: string } | undefined)?.code))) {
-        // As a transient close: no `error` for the game, a new connection after the backoff.
+        // As a transient close: a new connection after the backoff. Only five in a row are an `error` for the game, once.
+        if (++this.#refusals === REFUSALS_REPORTED) {
+          const body = message.error as { code?: string; message?: string };
+          this.emit('error', new MiniEngineError(body.message || 'Verbinden lukt nog niet.', body.code));
+        }
         socket.close();
       } else if (message.type === 'error') {
         const body = message.error as { code?: string; message?: string } | undefined;
