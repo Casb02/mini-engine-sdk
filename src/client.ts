@@ -23,6 +23,12 @@ interface Events<P, S, V> {
 }
 export interface WaitOptions { timeout?: number; signal?: AbortSignal }
 const transientReasons = new Set(['host_lagged', 'heartbeat_timeout', 'rate_limit', 'server_shutdown']);
+/**
+ * Named in `auth`: this client merges `presence` and `version` frames into `room`, so the engine
+ * (0.10+) sends those instead of a full snapshot and skips a snapshot `room` already equals.
+ * An older engine ignores the field and keeps sending full snapshots.
+ */
+const features = ['presence', 'dedupe'];
 let actionSequence = 0;
 interface RealtimeLink { send(frame: Record<string, Json>): boolean; self(): RealtimeFrom | null }
 interface RealtimeEntry { value: Json; from: RealtimeFrom; ts: number }
@@ -174,6 +180,26 @@ class RealtimeChannel implements Realtime {
     this.values = new Map();
   }
 }
+/** `room` with a `presence` frame merged in: `host_connected` and, per listed player, `connected` and `ready`. */
+function withPresence<P, S, V>(room: Snapshot<P, S, V>, frame: Record<string, unknown>): Snapshot<P, S, V> {
+  const updates = new Map<string, Record<string, unknown>>();
+  for (const item of Array.isArray(frame.players) ? frame.players as unknown[] : []) {
+    if (item && typeof item === 'object') updates.set(String((item as Record<string, unknown>).id), item as Record<string, unknown>);
+  }
+  return {
+    ...room,
+    host_connected: typeof frame.host_connected === 'boolean' ? frame.host_connected : room.host_connected,
+    players: room.players.map(player => {
+      const update = updates.get(player.id);
+      if (!update) return player;
+      return {
+        ...player,
+        connected: typeof update.connected === 'boolean' ? update.connected : player.connected,
+        ready: typeof update.ready === 'boolean' ? update.ready : player.ready,
+      };
+    }),
+  };
+}
 function listen<F>(map: Map<string, Set<F>>, name: string, fn: F): () => void {
   if (!map.has(name)) map.set(name, new Set());
   map.get(name)!.add(fn);
@@ -254,7 +280,7 @@ export class MiniEngine<P = Json, S = Record<string, Json>, V = Json> {
     }
     this.socket = socket;
     socket.onopen = () => {
-      if (this.socket === socket && !this.stopped) socket.send(JSON.stringify({ type: 'auth', token: this.token }));
+      if (this.socket === socket && !this.stopped) socket.send(JSON.stringify({ type: 'auth', token: this.token, features }));
     };
     socket.onmessage = event => {
       if (this.socket !== socket || this.stopped) return;
@@ -267,6 +293,12 @@ export class MiniEngine<P = Json, S = Record<string, Json>, V = Json> {
         this.connected = true;
         this.attempt = 0;
         if (!wasConnected) this.emit('status', 'connected');
+        this.emit('snapshot', this.room);
+      } else if (message.type === 'presence' || message.type === 'version') {
+        // Part of a snapshot: the rest of the projection is what `room` already holds.
+        if (!this.connected || !this.room) return;
+        if (message.type === 'version' && typeof message.version !== 'number') return;
+        this.room = message.type === 'presence' ? withPresence(this.room, message) : { ...this.room, version: message.version as number };
         this.emit('snapshot', this.room);
       } else if (message.type === 'ack') {
         const pending = this.pending.get(String(message.request_id));

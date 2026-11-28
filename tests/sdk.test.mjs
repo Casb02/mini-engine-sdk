@@ -72,7 +72,7 @@ test('auth precedes readiness, snapshots are semantic and commands use current v
   const socket = Socket.sockets.at(-1);
   assert.equal(socket.url, 'wss://party.test/api/v1/rooms/ABCDEF/ws');
   socket.open();
-  assert.deepEqual(socket.sent, [{type:'auth',token:'secret'}]);
+  assert.deepEqual(socket.sent, [{type:'auth',token:'secret',features:['presence','dedupe']}]);
   await assert.rejects(client.action('vote'), /verbonden/);
   const waiting = client.waitForSnapshot();
   socket.receive({type:'snapshot',room:snapshot(3)});
@@ -108,7 +108,7 @@ test('disconnect rejects commands and reconnect authenticates without replaying'
   const next=Socket.sockets.at(-1);
   assert.notEqual(next,socket);
   next.open();
-  assert.deepEqual(next.sent,[{type:'auth',token:'secret'}]);
+  assert.deepEqual(next.sent,[{type:'auth',token:'secret',features:['presence','dedupe']}]);
   socket.receive({type:'snapshot',room:snapshot(99)});
   assert.equal(client.room.version,2);
   next.receive({type:'snapshot',room:snapshot(4)});
@@ -146,6 +146,66 @@ test('once removes itself, waits can time out/abort/close and ready is correlate
   client.close(); await assert.rejects(closed,/gesloten/);
 });
 
+test('presence and version frames update the room and fire snapshot like a snapshot would', async () => {
+  const {client,socket}=attach();
+  const lobby={...snapshot(2), host_connected:true, players:[
+    {id:'a',name:'Ann',connected:true,ready:false,account_id:null},
+    {id:'b',name:'Bo',connected:true,ready:false,account_id:null},
+  ]};
+  socket.receive({type:'snapshot',room:lobby});
+  const before=client.room;
+  const seen=[];
+  client.on('snapshot',room=>seen.push(room));
+  const offline=client.waitForSnapshot(room=>!room.players[1].connected);
+  socket.receive({type:'presence',host_connected:true,players:[{id:'b',connected:false,ready:false}]});
+  assert.equal((await offline).players[1].connected,false);
+  assert.equal(seen.length,1);
+  assert.equal(client.room,seen[0]);
+  assert.notEqual(client.room,before,'a new room object, as with a snapshot');
+  assert.equal(before.players[1].connected,true,'the previous room is left as it was');
+  assert.equal(client.room.players[0],before.players[0],'unchanged players stay the same objects');
+  assert.equal(client.room.version,2,'presence never changes the version');
+  assert.equal(client.room.public_state,before.public_state);
+  socket.receive({type:'presence',host_connected:false,players:[{id:'a',connected:true,ready:true},{id:'stranger',connected:true,ready:true}]});
+  assert.equal(client.room.host_connected,false);
+  assert.deepEqual(client.room.players.map(p=>[p.id,p.connected,p.ready]),[['a',true,true],['b',false,false]]);
+  // Only the version changed, for instance when the host updated someone else's private state.
+  socket.receive({type:'version',version:3});
+  assert.equal(client.room.version,3);
+  assert.equal(seen.length,3);
+  const pending=client.setSettings({});
+  assert.equal(socket.sent.at(-1).expected_version,3,'commands use the merged version');
+  socket.receive({type:'ack',request_id:socket.sent.at(-1).request_id});
+  await pending;
+  socket.receive({type:'version',version:'4'});
+  assert.equal(client.room.version,3,'a malformed version frame is ignored');
+  client.close();
+});
+
+test('presence and version frames are ignored until the connection has its first snapshot', async () => {
+  const client=new MiniEngine({code:'ABCDEF',token:'secret',WebSocket:Socket,baseUrl:'https://party.test',reconnectDelay:1}).connect();
+  const socket=Socket.sockets.at(-1);
+  socket.open();
+  let count=0; client.on('snapshot',()=>count++);
+  socket.receive({type:'presence',host_connected:true,players:[]});
+  socket.receive({type:'version',version:5});
+  assert.equal(client.room,null);
+  assert.equal(count,0);
+  socket.receive({type:'snapshot',room:snapshot(2)});
+  socket.close();
+  await new Promise(resolve=>setTimeout(resolve,20));
+  const next=Socket.sockets.at(-1);
+  next.open();
+  // A reconnect keeps the old room until the new connection's snapshot; frames wait for it.
+  next.receive({type:'version',version:9});
+  assert.equal(client.room.version,2);
+  next.receive({type:'snapshot',room:snapshot(4)});
+  next.receive({type:'version',version:5});
+  assert.equal(client.room.version,5);
+  assert.equal(count,3);
+  client.close();
+});
+
 test('room sessions keep compatible keys and reject corrupt credentials', () => {
   const entries=new Map();
   const storage={getItem:key=>entries.get(key)??null,setItem:(key,value)=>entries.set(key,value),removeItem:key=>entries.delete(key)};
@@ -179,7 +239,7 @@ test('realtime emit is fire and forget, targeted and never queued while offline'
   const next=Socket.sockets.at(-1);
   next.open();
   next.receive({type:'snapshot', room:snapshot(3)});
-  assert.deepEqual(next.sent, [{type:'auth', token:'secret'}]);
+  assert.deepEqual(next.sent, [{type:'auth', token:'secret', features:['presence','dedupe']}]);
   client.close();
   assert.equal(client.realtime.emit('buzz'), false);
 });

@@ -740,3 +740,34 @@ test('a setup that throws ends the game at once, like ctx.reject', async () => {
   game.stop();
   room.client.close();
 });
+
+// Release 0.8.0: the client merges presence and version frames into a new `room` that shares the unchanged parts.
+test('runGame copes with presence and version frames and never changes the shared room objects', async () => {
+  const room = engine({ players: players('dani', 'sander') });
+  const errors = [];
+  const game = runGame(room.client, vote, { onError: error => errors.push(error.message) });
+  room.client.connect();
+  await tick(5);
+  const before = room.client.room;
+  const copy = JSON.stringify(before);
+  // A phone locks: only presence changes. Nothing to publish.
+  room.socket().receive({ type: 'presence', host_connected: true, players: [{ id: 'sander', connected: false, ready: true }] });
+  await tick(5);
+  assert.equal(room.writes().length, 1, 'presence alone writes nothing');
+  assert.equal(room.client.room.public_state, before.public_state, 'the client shares the unchanged parts');
+  // Only the version moved (another write that this projection does not show): the next write uses it.
+  room.state.room.version += 1;
+  room.socket().receive({ type: 'version', version: room.state.room.version });
+  await tick(5);
+  assert.equal(room.writes().length, 1);
+  room.action('dani', 'vote', { yes: true });
+  await tick(10);
+  assert.equal(room.writes().at(-1).expected_version, room.state.room.version - 1, 'built on the merged version');
+  assert.deepEqual(room.state.room.host_state.state.votes, { dani: true });
+  void game.state;
+  assert.equal(JSON.stringify(before), copy, 'runGame did not change a room object it was handed');
+  assert.equal(Object.isFrozen(before.players[0]), false);
+  assert.deepEqual(errors, []);
+  game.stop();
+  room.client.close();
+});
