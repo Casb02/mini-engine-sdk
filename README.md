@@ -190,6 +190,8 @@ Treat `client.room` and everything in it as read-only. After a small frame the S
 
 Outstanding commands reject on disconnect or timeout. Transient closures reconnect with bounded exponential backoff and fresh authentication; the SDK **never automatically replays commands**. After an uncertain result, inspect the latest snapshot. For an intentional retry of the same server-runtime action, reuse its explicit `actionId` (1–64 characters); server deduplication is scoped to actor and round and retains its last 256 ids. Host-runtime action acknowledgements confirm delivery to the host queue, not durable gameplay processing.
 
+Before its first snapshot the engine can refuse a connection with an `error` without `request_id`. Two refusals are transient: `auth_timeout`, when `auth` arrived after the engine's five seconds (a page whose main thread was busy as the socket opened, such as a slow phone still parsing a large script), and `internal_error`. After those the client reconnects with the same backoff and emits no `error`. Any other refusal (`unauthorized`, `room_not_found`, …) emits `error`, sets status `disconnected` and stops retrying. Up to SDK 0.7 `auth_timeout` stopped the client too.
+
 `MiniEngineError` exposes `.code` and optional HTTP `.status`. Explicitly handle errors from returned promises. An `error` event does not consume a rejected request promise.
 
 ## Rules as one definition: defineGame

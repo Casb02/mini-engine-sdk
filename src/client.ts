@@ -24,6 +24,12 @@ interface Events<P, S, V> {
 export interface WaitOptions { timeout?: number; signal?: AbortSignal }
 const transientReasons = new Set(['host_lagged', 'heartbeat_timeout', 'rate_limit', 'server_shutdown']);
 /**
+ * Refusals of a connection, before its first snapshot, that the next connection can overcome: `auth`
+ * arrived after the engine's five seconds (a busy page or a slow phone), or the engine failed to store.
+ * Any other refusal (`unauthorized`, `room_not_found`, …) stops the client.
+ */
+const transientRefusals = new Set(['auth_timeout', 'internal_error']);
+/**
  * Named in `auth`: this client merges `presence` and `version` frames into `room`, so the engine
  * (0.10+) sends those instead of a full snapshot and skips a snapshot `room` already equals.
  * An older engine ignores the field and keeps sending full snapshots.
@@ -477,6 +483,9 @@ export class MiniEngine<P = Json, S = Record<string, Json>, V = Json> {
           this.pending.delete(String(message.request_id));
           pending.resolve(message as unknown as Ack);
         }
+      } else if (message.type === 'error' && !this.connected && !message.request_id && transientRefusals.has(String((message.error as { code?: string } | undefined)?.code))) {
+        // As a transient close: no `error` for the game, a new connection after the backoff.
+        socket.close();
       } else if (message.type === 'error') {
         const body = message.error as { code?: string; message?: string } | undefined;
         const error = new MiniEngineError(body?.message || 'Verzoek mislukt.', body?.code);

@@ -128,6 +128,69 @@ test('terminal auth failure stops retry and explicit resume restores connection'
   client.close();
 });
 
+test('an auth that came too late, or a storage failure, before the first snapshot reconnects without an error for the game', async () => {
+  const client=new MiniEngine({code:'ABCDEF',token:'secret',WebSocket:Socket,baseUrl:'https://party.test',reconnectDelay:1}).connect();
+  const statuses=[], errors=[], closed=[];
+  client.on('status',status=>statuses.push(status));
+  client.on('error',error=>errors.push(error.code));
+  client.on('closed',reason=>closed.push(reason));
+  for (const code of ['auth_timeout','internal_error']) {
+    // The engine waits five seconds for auth; a page whose main thread is busy sends it later.
+    const refused=Socket.sockets.at(-1); refused.open();
+    refused.receive({type:'error',request_id:null,error:{code,message:'Nog niet'}});
+    assert.equal(refused.readyState,3,`${code}: the client closes the refused socket`);
+    await new Promise(resolve=>setTimeout(resolve,20));
+    assert.notEqual(Socket.sockets.at(-1),refused,`${code}: and connects again`);
+  }
+  const socket=Socket.sockets.at(-1); socket.open();
+  assert.deepEqual(socket.sent,[{type:'auth',token:'secret',features:['presence','dedupe']}]);
+  socket.receive({type:'snapshot',room:snapshot(2)});
+  assert.equal(client.connected,true);
+  assert.deepEqual([errors,closed],[[],[]]);
+  assert.equal(statuses.includes('disconnected'),false);
+  assert.equal(statuses.at(-1),'connected');
+  // Once connected, an error without request_id is only reported: it refuses no connection.
+  socket.receive({type:'error',request_id:null,error:{code:'internal_error',message:'Mislukt'}});
+  assert.deepEqual(errors,['internal_error']);
+  assert.equal(client.connected,true);
+  client.close();
+});
+
+test('a lasting refusal before the first snapshot stops the client instead of retrying', async () => {
+  for (const code of ['unauthorized','room_not_found','forbidden','a_code_from_a_newer_engine']) {
+    const client=new MiniEngine({code:'ABCDEF',token:'secret',WebSocket:Socket,baseUrl:'https://party.test',reconnectDelay:1}).connect();
+    const statuses=[], errors=[];
+    client.on('status',status=>statuses.push(status));
+    client.on('error',error=>errors.push(error.code));
+    const socket=Socket.sockets.at(-1); socket.open();
+    socket.receive({type:'error',request_id:null,error:{code,message:'Nee'}});
+    const count=Socket.sockets.length;
+    await new Promise(resolve=>setTimeout(resolve,20));
+    assert.equal(Socket.sockets.length,count,`${code}: no new connection`);
+    assert.deepEqual(errors,[code]);
+    assert.deepEqual(statuses,['disconnected']);
+  }
+});
+
+test('auth timeouts that keep coming back off like a dropped connection, to at most 15 s', async () => {
+  const delays=[];
+  const setTimer=globalThis.setTimeout;
+  globalThis.setTimeout=(fn,ms,...rest)=>{ delays.push(ms); return setTimer(fn,0,...rest); };
+  try {
+    const client=new MiniEngine({code:'ABCDEF',token:'secret',WebSocket:Socket,baseUrl:'https://party.test'}).connect();
+    for (let attempt=0; attempt<8; attempt++) {
+      const socket=Socket.sockets.at(-1); socket.open();
+      socket.receive({type:'error',request_id:null,error:{code:'auth_timeout',message:'Authenticeer binnen vijf seconden.'}});
+      await new Promise(resolve=>setTimer(resolve,5));
+      assert.notEqual(Socket.sockets.at(-1),socket);
+    }
+    client.close();
+  } finally { globalThis.setTimeout=setTimer; }
+  const steps=[500,1000,2000,4000,8000,15000,15000,15000];
+  assert.equal(delays.length,steps.length);
+  delays.forEach((delay,i)=>assert.ok(delay>=steps[i]&&delay<=steps[i]*1.2,`attempt ${i}: ${delay} ms`));
+});
+
 test('once removes itself, waits can time out/abort/close and ready is correlated', async () => {
   const {client,socket}=attach({requestTimeout:5});
   let count=0; client.once('snapshot',()=>count++);
