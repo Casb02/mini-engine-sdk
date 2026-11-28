@@ -1,4 +1,4 @@
-import { ApiClient, MiniEngine, type Account, type AccountAchievement, type AchievementEarned, type Ack, type GameInfo, type Manifest, type MediaItem, type MediaList, type MediaRequest, type MediaUpload, type ActionPayloads, type Json, type JsonCompatible, type Realtime, type RealtimeFrom, type RoomSet, type SavedSet, type SetKind, type SetSchema, type SetSummary, type Snapshot, type Clock, type RoomTimer, type TimerFired, type Timers } from '@casb02/mini-engine-sdk';
+import { ApiClient, MiniEngine, type Account, type AccountAchievement, type AchievementEarned, type Ack, type GameInfo, type Manifest, type MediaItem, type MediaList, type MediaRequest, type MediaUpload, type ActionPayloads, type Json, type JsonCompatible, type Realtime, type RealtimeFrom, type RoomSet, type SavedSet, type SetKind, type SetSchema, type SetSummary, type Snapshot, type Clock, type RoomTimer, type TimerFired, type Timers, type PresenceUpdate, type VersionUpdate } from '@casb02/mini-engine-sdk';
 const api = new ApiClient({ baseUrl: 'http://localhost:3000', accountToken: 'secret' });
 void api.createRoom({ game_id: 'vote', config: { host_mode: 'moderator' } });
 // 0.5.2: the creating device is the TV and has no seat.
@@ -228,3 +228,7 @@ void timers.set('answer', 1000, () => 1);
 void timers.set('answer', { deadline: 1 });
 // @ts-expect-error the clock is read-only
 client.clock.offset = 5;
+// Engine 0.10+: the small frames the client merges into `room` itself.
+const presence: PresenceUpdate = { type: 'presence', host_connected: true, players: [{ id: 'p1', connected: false, ready: true }] };
+const versionOnly: VersionUpdate = { type: 'version', version: 4 };
+void presence; void versionOnly;

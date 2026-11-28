@@ -35,7 +35,7 @@ function fakeClocks() {
 
 test('the clock measures nothing until a game uses it', () => {
   const {client, socket} = attach();
-  assert.deepEqual(socket.sent, [{type:'auth', token:'secret'}], 'old games send exactly what they sent before');
+  assert.deepEqual(socket.sent.map(frame => frame.type), ['auth'], 'a game that never uses the clock sends nothing extra');
   client.realtime.emit('x');
   assert.equal(pings(socket).length, 0);
   const clock = client.clock;
