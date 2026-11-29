@@ -8,8 +8,10 @@ import { fileURLToPath } from 'node:url';
 import { TEMPLATES, gameFiles, resolveOptions, templateList } from '../bin/templates.mjs';
 
 const tsc = fileURLToPath(new URL('../node_modules/typescript/bin/tsc', import.meta.url));
+// Without NODE_TEST_CONTEXT: a `node --test` started inside this test run would otherwise report to it and exit 0 on failures.
+const { NODE_TEST_CONTEXT, ...env } = process.env;
 const run = (args, cwd) => new Promise(resolve => {
-  const child = spawn(process.execPath, args, { cwd });
+  const child = spawn(process.execPath, args, { cwd, env });
   let out = '';
   child.stdout.on('data', chunk => (out += chunk));
   child.stderr.on('data', chunk => (out += chunk));
@@ -121,4 +123,14 @@ test('every scaffold lets go of its own wake lock while the game lets the screen
     assert.match(room, /client\.on\('attention', draw\)/, `${name}: asks again when the screen wakes`);
   }
   assert.match(gameFiles('lock-beurten', { template: 'beurten' })['assets/app.js'], /if \(me\) client\.attention\(/);
+});
+
+test('quiz-regels: the tests get testGame from a copy of the test entry, next to the bundle the pages get', () => {
+  const files = gameFiles('kwis', { template: 'quiz-regels' });
+  assert.doesNotMatch(String(files['types/mini-engine.js']), /function testGame/, 'the copy of the served bundle has no testGame');
+  assert.match(String(files['types/mini-engine-test.js']), /function testGame/);
+  assert.match(String(files['types/mini-engine-test.js']), /from "\.\/mini-engine\.js"/, 'and imports the bundle next to it');
+  assert.match(String(files['types/mini-engine-test.d.ts']), /export declare function testGame/);
+  assert.match(String(files['tests/logic.test.mjs']), /from '\.\.\/types\/mini-engine-test\.js'/);
+  assert.equal(gameFiles('kwis', { template: 'quiz' })['types/mini-engine-test.js'], undefined, 'other templates carry no SDK copy');
 });

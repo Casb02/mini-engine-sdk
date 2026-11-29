@@ -1,6 +1,24 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { GameRejection, MiniEngine, defineGame, runGame, testGame } from '../dist/mini-engine.js';
+import { GameRejection, MiniEngine, defineGame, runGame } from '../dist/mini-engine.js';
+import * as browser from '../dist/mini-engine.js';
+import * as forTests from '../dist/mini-engine-test.js';
+import { readFile } from 'node:fs/promises';
+import { testGame } from '../dist/mini-engine-test.js';
+
+test('testGame lives in the test entry, not in the bundle the engine serves to every page', async () => {
+  assert.equal('testGame' in browser, false);
+  assert.doesNotMatch(await readFile(new URL('../dist/mini-engine.js', import.meta.url), 'utf8'), /function testGame|Rules are deterministic/);
+  assert.equal(typeof forTests.testGame, 'function');
+  // The test entry re-exports the bundle itself, so both share one runtime: one GameRejection, one defineGame.
+  assert.equal(forTests.GameRejection, GameRejection);
+  assert.equal(forTests.defineGame, defineGame);
+  assert.equal(forTests.MiniEngine, MiniEngine);
+  assert.match(await readFile(new URL('../dist/mini-engine-test.js', import.meta.url), 'utf8'), /from "\.\/mini-engine\.js"/);
+  let rejection;
+  try { testGame({ setup: ctx => ctx.reject('nope'), view: { public: state => state } }).start(); } catch (error) { rejection = error; }
+  assert.ok(rejection instanceof GameRejection, 'a refusal from testGame is the GameRejection of the bundle');
+});
 
 // A small vote with a secret, a timer and every hook, used by most tests below.
 const vote = {

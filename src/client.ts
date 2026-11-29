@@ -408,6 +408,17 @@ function framer(): Window | null {
   const parent = (globalThis as { parent?: Window }).parent;
   return parent && (parent as unknown) !== globalThis ? parent : null;
 }
+/** Adds `key` to a set that keeps the latest 1024; false when it was in it already. */
+function remember(set: Set<string>, key: string): boolean {
+  if (set.has(key)) return false;
+  set.add(key);
+  if (set.size > 1024) set.delete(set.values().next().value as string);
+  return true;
+}
+/** @internal What opened in an envelope: every submission, the seats that were to hand in and those that did not. */
+export function openedEnvelope<R>(id: string, data: Json, reason: R, entries: Record<string, Json>, players: readonly string[]) {
+  return { id, data, reason, entries, players: [...players], missing: players.filter(player => !Object.hasOwn(entries, player)) };
+}
 function listen<F>(map: Map<string, Set<F>>, name: string, fn: F): () => void {
   if (!map.has(name)) map.set(name, new Set());
   map.get(name)!.add(fn);
@@ -752,15 +763,7 @@ export class MiniEngine<P = Json, S = Record<string, Json>, V = Json> {
   }
   /** At least once from the engine, at most once per client to the game; then confirmed, also a repeat. */
   #timerFired(fired: TimerFired): void {
-    const key = `${fired.id}\u0000${fired.deadline}`;
-    if (!this.#fired.has(key)) {
-      this.#fired.add(key);
-      if (this.#fired.size > 1024) {
-        const oldest = this.#fired.values().next().value;
-        if (oldest !== undefined) this.#fired.delete(oldest);
-      }
-      this.emit('timer', fired);
-    }
+    if (remember(this.#fired, `${fired.id}\u0000${fired.deadline}`)) this.emit('timer', fired);
     this.sendRealtime({ type: 'timer.ack', id: fired.id, deadline: fired.deadline, request_id: `timer-${++this.serial}` });
   }
   /**
@@ -772,17 +775,8 @@ export class MiniEngine<P = Json, S = Record<string, Json>, V = Json> {
     const envelope = this.room?.sealed && Object.hasOwn(this.room.sealed, id) ? this.room.sealed[id] : undefined;
     // The snapshot comes first; should this copy still show it sealed, leave it unconfirmed so it comes again.
     if (envelope?.started_at === startedAt && envelope.status !== 'revealed') return;
-    if (!this.#revealed.has(key) && envelope?.started_at === startedAt) {
-      this.#revealed.add(key);
-      if (this.#revealed.size > 1024) {
-        const oldest = this.#revealed.values().next().value;
-        if (oldest !== undefined) this.#revealed.delete(oldest);
-      }
-      const entries = { ...(envelope.entries ?? {}) };
-      this.emit('sealed', {
-        id, started_at: startedAt, reason: envelope.reason ?? 'host', data: envelope.data ?? null, entries,
-        players: [...envelope.players], missing: envelope.players.filter(player => !Object.hasOwn(entries, player)),
-      });
+    if (envelope?.started_at === startedAt && remember(this.#revealed, key)) {
+      this.emit('sealed', { ...openedEnvelope(id, envelope.data ?? null, envelope.reason ?? 'host', { ...(envelope.entries ?? {}) }, envelope.players), started_at: startedAt });
     }
     this.sendRealtime({ type: 'sealed.ack', id, started_at: startedAt, request_id: `sealed-${++this.serial}` });
   }
