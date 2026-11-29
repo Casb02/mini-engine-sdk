@@ -1,6 +1,28 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { GameRejection, MiniEngine, defineGame, runGame, testGame } from '../dist/mini-engine.js';
+import { GameRejection, MiniEngine, defineGame, runGame } from '../dist/mini-engine.js';
+import * as browser from '../dist/mini-engine.js';
+import * as forTests from '../dist/mini-engine-test.js';
+import { readFile } from 'node:fs/promises';
+import { testGame } from '../dist/mini-engine-test.js';
+
+test('testGame lives in the test entry, not in the bundle the engine serves to every page', async () => {
+  assert.equal('testGame' in browser, false);
+  assert.doesNotMatch(await readFile(new URL('../dist/mini-engine.js', import.meta.url), 'utf8'), /function testGame|Rules are deterministic/);
+  assert.equal(typeof forTests.testGame, 'function');
+  // The test entry re-exports the bundle itself, so both share one runtime: one GameRejection, one defineGame.
+  assert.equal(forTests.GameRejection, GameRejection);
+  assert.equal(forTests.defineGame, defineGame);
+  assert.equal(forTests.MiniEngine, MiniEngine);
+  assert.match(await readFile(new URL('../dist/mini-engine-test.js', import.meta.url), 'utf8'), /from "\.\/mini-engine\.js"/);
+  // No helpers as exports of the bundle: only the core that needs this runtime, frozen, under a name that says it is internal.
+  for (const helper of ['openedEnvelope', 'gameInternals', 'json', 'freeze']) assert.equal(helper in browser, false, helper);
+  assert.deepEqual(Object.keys(browser.__internals), ['play', 'project']);
+  assert.ok(Object.isFrozen(browser.__internals));
+  let rejection;
+  try { testGame({ setup: ctx => ctx.reject('nope'), view: { public: state => state } }).start(); } catch (error) { rejection = error; }
+  assert.ok(rejection instanceof GameRejection, 'a refusal from testGame is the GameRejection of the bundle');
+});
 
 // A small vote with a secret, a timer and every hook, used by most tests below.
 const vote = {
@@ -38,6 +60,9 @@ function close(state, ctx) {
 }
 /** Everything public: for tests where the split does not matter. */
 const all = { public: state => state };
+/** As the engine's json_depth: arrays and objects in one another, a scalar is 0. The engine refuses a layer deeper than 64. */
+const depthOf = value => (value !== null && typeof value === 'object' ? 1 + Math.max(0, ...Object.values(value).map(depthOf)) : 0);
+const nested = depth => Array.from({ length: depth }).reduce(inner => [inner], 1);
 
 test('defineGame checks the shape and names the mistake', () => {
   assert.equal(defineGame(vote), vote);
@@ -111,6 +136,28 @@ test('strict tests refuse the clocks, Math.random and state that is not JSON', (
   assert.throws(() => start(() => ({ n: NaN })), /state\.n is NaN/);
   assert.throws(() => start(() => ({ big: 'x'.repeat(70000) })), /bytes; the engine allows 65536/);
   assert.deepEqual(start(() => ({ b: 1, a: { d: 1, c: undefined } })), { a: { d: 1 }, b: 1 });
+});
+
+test('a state, its views and timer data nest exactly as deep as the engine takes them', () => {
+  // The engine takes every layer up to 64 levels; host_state holds the state one level down, and a timer's data three.
+  const deep = {
+    setup: ctx => { ctx.timer('t', 1000, nested(61)); return { deep: nested(62) }; },
+    actions: { nest: (_state, data) => ({ deep: nested(data.levels - 1) }), timer: (_state, data, ctx) => { ctx.timer('t', 1000, nested(data.levels)); } },
+    view: { public: () => nested(64), player: () => nested(64) },
+  };
+  const tooDeep = (what, levels) => new RegExp(`^RangeError: ${what}\\S* nests more than ${levels} levels deep\\.$`);
+  for (const strict of [true, false]) {
+    const game = testGame(deep, { strict });
+    assert.equal(depthOf(game.start()), 63, 'the deepest state');
+    const { public_state, host_state, player_states } = game.update();
+    assert.deepEqual([host_state, public_state, player_states.p1].map(depthOf), [64, 64, 64], 'the deepest layers the engine takes');
+    assert.throws(() => game.act('p1', 'nest', { levels: 64 }), tooDeep('state\\.deep', 63), 'one more the engine refuses');
+    assert.equal(depthOf(game.state), 63, 'and it is not kept');
+    assert.throws(() => game.act('p1', 'timer', { levels: 62 }), tooDeep('timer t', 61));
+    assert.throws(() => testGame({ ...deep, setup: () => ({ deep: nested(63) }) }, { strict }).start(), tooDeep('state\\.deep', 63));
+    assert.throws(() => testGame({ ...deep, view: { public: () => nested(65) } }, { strict }).start(), tooDeep('public view', 64));
+    assert.throws(() => testGame({ ...deep, view: { public: () => ({}), player: () => nested(65) } }, { strict }).start(), tooDeep('view of p1', 64));
+  }
 });
 
 test('action data: __proto__ stays a plain key, and data that nests too deep is refused as invalid_data', () => {
@@ -265,6 +312,7 @@ function engine(room, { onSetState = () => 'apply', onLifecycle = () => 'apply',
       if (decide === 'conflict') { state.room.version += 1; snapshot(); log.push(`write ${n}: conflict`); return fail('version_conflict'); }
       if (frame.expected_version !== state.room.version) { log.push(`write ${n}: version_conflict`); return fail('version_conflict'); }
       if (Object.keys(frame.player_states ?? {}).some(id => !state.room.players.some(player => player.id === id))) { log.push(`write ${n}: invalid_request`); return fail('invalid_request'); }
+      if ([frame.public_state, frame.host_state ?? null, ...Object.values(frame.player_states ?? {})].some(layer => depthOf(layer) > 64)) { log.push(`write ${n}: too deep`); return fail('invalid_request'); }
       Object.assign(state.room, { public_state: frame.public_state, host_state: frame.host_state ?? null, player_states: frame.player_states ?? {}, version: state.room.version + 1 });
       log.push(`write ${n}: stored`);
       if (decide === 'drop') return socket.close();
@@ -317,6 +365,36 @@ test('runGame on the host: setup on start, actions published with expected_versi
     { type: 'rt.emit', channel: 'me:reject', data: { action: 'vote', reason: 'already_voted', details: null }, to: ['dani'] },
     { type: 'rt.emit', channel: 'me:reject', data: { action: 'vote', reason: 'bad_vote', details: { got: null } }, to: ['sander'] },
   ]);
+  game.stop();
+  room.client.close();
+});
+
+test('runGame publishes the deepest state, views and timer data the engine takes, and never one level more', async () => {
+  const errors = [];
+  const room = engine({ players: players('dani') });
+  const game = runGame(room.client, {
+    setup: ctx => { ctx.timer('t', 60_000, nested(61)); return { deep: nested(62), view: 64 }; },
+    actions: {
+      nest: (state, data) => ({ ...state, deep: nested(data.levels - 1) }),
+      timer: (_state, data, ctx) => { ctx.timer('t', 60_000, nested(data.levels)); },
+      view: (state, data) => { state.view = data.levels; },
+    },
+    view: { public: state => nested(state.view), player: state => nested(state.view) },
+  }, { onError: error => errors.push(error.message) });
+  room.client.connect();
+  await tick(5);
+  const [first] = room.writes();
+  assert.deepEqual([first.host_state, first.public_state, first.player_states.dani].map(depthOf), [64, 64, 64]);
+  room.action('dani', 'nest', { levels: 64 }, '2');
+  room.action('dani', 'timer', { levels: 62 }, '3');
+  room.action('dani', 'view', { levels: 65 }, '4');
+  await tick(10);
+  assert.equal(room.log.filter(entry => entry.endsWith('too deep')).length, 0, 'the engine refused nothing');
+  for (const pattern of [/^state\.deep\S* nests more than 63/, /^timer t\S* nests more than 61/, /^public view\S* nests more than 64/, /^view of dani\S* nests more than 64/]) {
+    assert.ok(errors.some(message => pattern.test(message)), String(pattern));
+  }
+  assert.equal(game.state.view, 65, 'the step itself goes on; the views keep what was published');
+  assert.deepEqual(room.writes().at(-1).public_state, nested(64));
   game.stop();
   room.client.close();
 });
