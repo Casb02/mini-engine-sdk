@@ -72,7 +72,7 @@ test('auth precedes readiness, snapshots are semantic and commands use current v
   const socket = Socket.sockets.at(-1);
   assert.equal(socket.url, 'wss://party.test/api/v1/rooms/ABCDEF/ws');
   socket.open();
-  assert.deepEqual(socket.sent, [{type:'auth',token:'secret'}]);
+  assert.deepEqual(socket.sent, [{type:'auth',token:'secret',features:['presence','dedupe']}]);
   await assert.rejects(client.action('vote'), /verbonden/);
   const waiting = client.waitForSnapshot();
   socket.receive({type:'snapshot',room:snapshot(3)});
@@ -108,7 +108,7 @@ test('disconnect rejects commands and reconnect authenticates without replaying'
   const next=Socket.sockets.at(-1);
   assert.notEqual(next,socket);
   next.open();
-  assert.deepEqual(next.sent,[{type:'auth',token:'secret'}]);
+  assert.deepEqual(next.sent,[{type:'auth',token:'secret',features:['presence','dedupe']}]);
   socket.receive({type:'snapshot',room:snapshot(99)});
   assert.equal(client.room.version,2);
   next.receive({type:'snapshot',room:snapshot(4)});
@@ -128,6 +128,294 @@ test('terminal auth failure stops retry and explicit resume restores connection'
   client.close();
 });
 
+test('an auth that came too late, or a storage failure, before the first snapshot reconnects without an error for the game', async () => {
+  const client=new MiniEngine({code:'ABCDEF',token:'secret',WebSocket:Socket,baseUrl:'https://party.test',reconnectDelay:1}).connect();
+  const statuses=[], errors=[], closed=[];
+  client.on('status',status=>statuses.push(status));
+  client.on('error',error=>errors.push(error.code));
+  client.on('closed',reason=>closed.push(reason));
+  for (const code of ['auth_timeout','internal_error']) {
+    // The engine waits five seconds for auth; a page whose main thread is busy sends it later.
+    const refused=Socket.sockets.at(-1); refused.open();
+    refused.receive({type:'error',request_id:null,error:{code,message:'Nog niet'}});
+    assert.equal(refused.readyState,3,`${code}: the client closes the refused socket`);
+    await new Promise(resolve=>setTimeout(resolve,20));
+    assert.notEqual(Socket.sockets.at(-1),refused,`${code}: and connects again`);
+  }
+  const socket=Socket.sockets.at(-1); socket.open();
+  assert.deepEqual(socket.sent,[{type:'auth',token:'secret',features:['presence','dedupe']}]);
+  socket.receive({type:'snapshot',room:snapshot(2)});
+  assert.equal(client.connected,true);
+  assert.deepEqual([errors,closed],[[],[]]);
+  assert.equal(statuses.includes('disconnected'),false);
+  assert.equal(statuses.at(-1),'connected');
+  // Once connected, an error without request_id is only reported: it refuses no connection.
+  socket.receive({type:'error',request_id:null,error:{code:'internal_error',message:'Mislukt'}});
+  assert.deepEqual(errors,['internal_error']);
+  assert.equal(client.connected,true);
+  client.close();
+});
+
+test('a lasting refusal before the first snapshot stops the client instead of retrying', async () => {
+  for (const code of ['unauthorized','room_not_found','forbidden','a_code_from_a_newer_engine']) {
+    const client=new MiniEngine({code:'ABCDEF',token:'secret',WebSocket:Socket,baseUrl:'https://party.test',reconnectDelay:1}).connect();
+    const statuses=[], errors=[];
+    client.on('status',status=>statuses.push(status));
+    client.on('error',error=>errors.push(error.code));
+    const socket=Socket.sockets.at(-1); socket.open();
+    socket.receive({type:'error',request_id:null,error:{code,message:'Nee'}});
+    const count=Socket.sockets.length;
+    await new Promise(resolve=>setTimeout(resolve,20));
+    assert.equal(Socket.sockets.length,count,`${code}: no new connection`);
+    assert.deepEqual(errors,[code]);
+    assert.deepEqual(statuses,['disconnected']);
+  }
+});
+
+test('auth timeouts that keep coming back off like a dropped connection, to at most 15 s', async () => {
+  const delays=[];
+  const setTimer=globalThis.setTimeout;
+  globalThis.setTimeout=(fn,ms,...rest)=>{ delays.push(ms); return setTimer(fn,0,...rest); };
+  try {
+    const client=new MiniEngine({code:'ABCDEF',token:'secret',WebSocket:Socket,baseUrl:'https://party.test'}).connect();
+    for (let attempt=0; attempt<8; attempt++) {
+      const socket=Socket.sockets.at(-1); socket.open();
+      socket.receive({type:'error',request_id:null,error:{code:'auth_timeout',message:'Authenticeer binnen vijf seconden.'}});
+      await new Promise(resolve=>setTimer(resolve,5));
+      assert.notEqual(Socket.sockets.at(-1),socket);
+    }
+    client.close();
+  } finally { globalThis.setTimeout=setTimer; }
+  const steps=[500,1000,2000,4000,8000,15000,15000,15000];
+  assert.equal(delays.length,steps.length);
+  delays.forEach((delay,i)=>assert.ok(delay>=steps[i]&&delay<=steps[i]*1.2,`attempt ${i}: ${delay} ms`));
+});
+
+/** A page that goes out of view and comes back, with the events a browser sends; `restore()` puts the globals back. */
+function fakePage() {
+  const doc = new EventTarget(), win = new EventTarget();
+  doc.visibilityState = 'visible';
+  const saved = Object.getOwnPropertyDescriptors(globalThis);
+  Object.defineProperty(globalThis, 'document', { configurable:true, value:doc });
+  globalThis.addEventListener = win.addEventListener.bind(win);
+  globalThis.removeEventListener = win.removeEventListener.bind(win);
+  return {
+    on: (type, fn) => win.addEventListener(type, fn),
+    hide() { doc.visibilityState='hidden'; doc.dispatchEvent(new Event('visibilitychange')); win.dispatchEvent(new Event('pagehide')); },
+    // Unlocked: only visibilitychange. Out of the back/forward cache: pageshow as well.
+    show({ pageshow = true } = {}) { doc.visibilityState='visible'; doc.dispatchEvent(new Event('visibilitychange')); if (pageshow) win.dispatchEvent(new Event('pageshow')); },
+    restore() {
+      for (const name of ['document','addEventListener','removeEventListener']) {
+        if (saved[name]) Object.defineProperty(globalThis, name, saved[name]); else delete globalThis[name];
+      }
+    },
+  };
+}
+
+test('reconnecting: backoff after auth_timeout, at once when the page is back in view, never within the rate_limit cooldown and never after a lasting refusal', t => {
+  t.mock.timers.enable({ apis:['setTimeout','Date'], now:1_000_000 });
+  t.mock.method(Math, 'random', () => 0);
+  const page = fakePage();
+  const first = Socket.sockets.length;
+  const made = () => Socket.sockets.length - first;
+  // Never two sockets at a time: every socket but the last is closed.
+  const one = () => assert.ok(Socket.sockets.slice(first, -1).every(socket => socket.readyState === 3), 'one socket at a time');
+  const refuse = (socket, code) => socket.receive({ type:'error', request_id:null, error:{ code, message:'Nee' } });
+  try {
+    const client = new MiniEngine({ code:'ABCDEF', token:'secret', WebSocket:Socket, baseUrl:'https://party.test' }).connect();
+    let socket = Socket.sockets.at(-1); socket.open();
+    refuse(socket, 'auth_timeout');
+    t.mock.timers.tick(499);
+    assert.equal(made(), 1, 'auth_timeout: not before the backoff of 500 ms');
+    t.mock.timers.tick(1);
+    assert.equal(made(), 2, 'auth_timeout: then a new socket');
+
+    socket = Socket.sockets.at(-1); socket.open();
+    refuse(socket, 'auth_timeout');
+    t.mock.timers.tick(200);
+    assert.equal(made(), 2, 'the second backoff is 1000 ms');
+    page.hide();
+    page.show();
+    assert.equal(made(), 3, 'back in view: at once, and one socket for visibilitychange and pageshow');
+    t.mock.timers.tick(5000);
+    assert.equal(made(), 3, 'the backoff timer is gone');
+    one();
+
+    socket = Socket.sockets.at(-1); socket.open();
+    socket.receive({ type:'snapshot', room:snapshot(2) });
+    socket.receive({ type:'closed', reason:'rate_limit' });
+    t.mock.timers.tick(1000);
+    page.hide();
+    page.show();
+    assert.equal(made(), 3, 'rate_limit: back in view within the cooldown of 1.2 s does not connect');
+    t.mock.timers.tick(199);
+    assert.equal(made(), 3);
+    t.mock.timers.tick(1);
+    assert.equal(made(), 4, 'rate_limit: after the cooldown');
+    one();
+
+    for (const [connected, lasting] of [[false, s => refuse(s, 'unauthorized')], [true, s => s.receive({ type:'closed', reason:'session_replaced' })]]) {
+      socket = Socket.sockets.at(-1); socket.open();
+      if (connected) socket.receive({ type:'snapshot', room:snapshot(3) });
+      lasting(socket);
+      const count = made();
+      page.hide();
+      page.show();
+      t.mock.timers.tick(60_000);
+      assert.equal(made(), count, 'a lasting refusal or close: no attempt, also not back in view');
+      client.resume();
+    }
+    client.close();
+    const count = made();
+    page.hide();
+    page.show();
+    t.mock.timers.tick(60_000);
+    assert.equal(made(), count, 'close(): no attempt');
+
+    // The games close the client on pagehide and resume it on pageshow: still one new socket.
+    page.on('pagehide', () => client.close());
+    page.on('pageshow', () => client.resume());
+    client.resume();
+    socket = Socket.sockets.at(-1); socket.open();
+    socket.receive({ type:'snapshot', room:snapshot(4) });
+    page.hide();
+    assert.equal(socket.readyState, 3);
+    page.show();
+    assert.equal(made(), count + 2);
+    one();
+    client.close();
+  } finally { page.restore(); }
+});
+
+test('back in view, an open connection has to answer a ping within 4 s, or the client connects again at once', async t => {
+  t.mock.timers.enable({ apis:['setTimeout','Date'], now:1_000_000 });
+  const page = fakePage();
+  const pings = socket => socket.sent.filter(message => message.type === 'ping');
+  try {
+    const client = new MiniEngine({ code:'ABCDEF', token:'secret', WebSocket:Socket, baseUrl:'https://party.test', requestTimeout:60_000 }).connect();
+    const socket = Socket.sockets.at(-1); socket.open();
+    page.hide();
+    page.show();
+    assert.deepEqual(pings(socket), [], 'no ping before the snapshot: the engine wants auth first');
+    socket.receive({ type:'snapshot', room:snapshot(2) });
+
+    page.hide();
+    page.show();
+    assert.equal(pings(socket).length, 1, 'one ping for visibilitychange and pageshow');
+    assert.match(pings(socket)[0].request_id, /^alive-/);
+    socket.receive({ type:'ack', request_id:pings(socket)[0].request_id, ts:Date.now() });
+    t.mock.timers.tick(10_000);
+    assert.equal(Socket.sockets.at(-1), socket, 'answered: the connection stays');
+
+    page.hide();
+    page.show({ pageshow:false });
+    page.hide();
+    t.mock.timers.tick(10_000);
+    assert.equal(Socket.sockets.at(-1), socket, 'out of view before the answer could come: no verdict');
+
+    const pending = client.action('vote');
+    page.show({ pageshow:false });
+    t.mock.timers.tick(3999);
+    assert.equal(Socket.sockets.at(-1), socket);
+    t.mock.timers.tick(1);
+    const next = Socket.sockets.at(-1);
+    assert.notEqual(next, socket, 'no answer: a new socket at once');
+    assert.equal(socket.readyState, 3, 'and the dead one is closed');
+    await assert.rejects(pending, error => error.code === 'disconnected');
+    next.open();
+    next.receive({ type:'snapshot', room:snapshot(5) });
+    socket.receive({ type:'snapshot', room:snapshot(99) });
+    assert.equal(client.room.version, 5, 'the old socket no longer counts');
+    client.close();
+  } finally { page.restore(); }
+});
+
+test('on a slow but living link the ping gets three measured round trips, at least 4 s and at most 15 s', async t => {
+  t.mock.timers.enable({ apis:['setTimeout','Date'], now:1_000_000 });
+  t.mock.method(performance, 'now', () => Date.now());
+  const page = fakePage();
+  const pings = socket => socket.sent.filter(message => message.type === 'ping');
+  // Each direction takes 2.2 s, as in a slow-link proxy: a round trip is 4.4 s, more than the 4 s floor.
+  const slow = (socket, message) => setTimeout(() => socket.receive(message), 4400);
+  try {
+    const client = new MiniEngine({ code:'ABCDEF', token:'secret', WebSocket:Socket, baseUrl:'https://party.test', requestTimeout:60_000 }).connect();
+    let socket = Socket.sockets.at(-1); socket.open();
+    slow(socket, { type:'snapshot', room:snapshot(2) });
+    t.mock.timers.tick(4400);
+    assert.equal(client.connected, true, 'auth to the first snapshot: 4.4 s, the first round trip measured');
+    const pending = client.action('vote');
+    page.hide();
+    page.show();
+    slow(socket, { type:'ack', request_id:pings(socket).at(-1).request_id, ts:Date.now() });
+    t.mock.timers.tick(4400);
+    t.mock.timers.tick(20_000);
+    assert.equal(Socket.sockets.at(-1), socket, 'answered after 4.4 s, within 13.2 s: the healthy socket stays');
+    socket.receive({ type:'ack', request_id:socket.sent.find(message => message.type === 'action').request_id });
+    await pending;
+
+    page.hide();
+    page.show();
+    t.mock.timers.tick(13_199);
+    assert.equal(Socket.sockets.at(-1), socket, 'no answer: still waiting at 13.2 s minus 1 ms');
+    t.mock.timers.tick(1);
+    assert.notEqual(Socket.sockets.at(-1), socket, 'then a new socket');
+
+    socket = Socket.sockets.at(-1); socket.open();
+    setTimeout(() => socket.receive({ type:'snapshot', room:snapshot(3) }), 9000);
+    t.mock.timers.tick(9000);
+    page.hide();
+    page.show();
+    t.mock.timers.tick(14_999);
+    assert.equal(Socket.sockets.at(-1), socket, 'three times 9 s is more than 15 s: the limit counts');
+    t.mock.timers.tick(1);
+    assert.notEqual(Socket.sockets.at(-1), socket);
+
+    // A round trip of the clock counts too.
+    socket = Socket.sockets.at(-1); socket.open();
+    socket.receive({ type:'snapshot', room:snapshot(4) });
+    void client.clock.now();
+    t.mock.timers.tick(3000);
+    socket.receive({ type:'ack', request_id:pings(socket).find(ping => ping.request_id.startsWith('clock-')).request_id, ts:Date.now() });
+    page.hide();
+    page.show();
+    t.mock.timers.tick(8999);
+    assert.equal(Socket.sockets.at(-1), socket, 'a clock ping of 3 s: the probe waits 9 s');
+    t.mock.timers.tick(1);
+    assert.notEqual(Socket.sockets.at(-1), socket);
+    client.close();
+  } finally { page.restore(); }
+});
+
+test('five transient refusals in a row are one error for the game; retrying goes on and a connection starts the count again', t => {
+  t.mock.timers.enable({ apis:['setTimeout','Date'], now:1_000_000 });
+  const client = new MiniEngine({ code:'ABCDEF', token:'secret', WebSocket:Socket, baseUrl:'https://party.test', reconnectDelay:1 });
+  const errors = [], statuses = [];
+  client.on('error', error => errors.push([error.code, error.message]));
+  client.on('status', status => statuses.push(status));
+  client.connect();
+  const refuse = code => {
+    const socket = Socket.sockets.at(-1); socket.open();
+    socket.receive({ type:'error', request_id:null, error:{ code, message:'Authenticeer binnen vijf seconden.' } });
+    t.mock.timers.tick(20_000);
+    assert.notEqual(Socket.sockets.at(-1), socket, 'and it tries again');
+  };
+  for (const code of ['auth_timeout','internal_error','auth_timeout','auth_timeout']) refuse(code);
+  assert.deepEqual(errors, [], 'four: nothing yet');
+  refuse('auth_timeout');
+  assert.deepEqual(errors, [['auth_timeout','Authenticeer binnen vijf seconden.']], 'the fifth: one error, with the code');
+  for (let i = 0; i < 5; i++) refuse('auth_timeout');
+  assert.equal(errors.length, 1, 'once');
+  const socket = Socket.sockets.at(-1); socket.open();
+  socket.receive({ type:'snapshot', room:snapshot(2) });
+  socket.close();
+  t.mock.timers.tick(20_000);
+  for (let i = 0; i < 5; i++) refuse('auth_timeout');
+  assert.equal(errors.length, 2, 'after a connection the count starts again');
+  assert.equal(statuses.filter(status => status === 'reconnecting').length, 16, 'one reconnecting per new socket');
+  assert.equal(statuses.filter(status => status === 'connecting').length, 1);
+  client.close();
+});
+
 test('once removes itself, waits can time out/abort/close and ready is correlated', async () => {
   const {client,socket}=attach({requestTimeout:5});
   let count=0; client.once('snapshot',()=>count++);
@@ -144,6 +432,66 @@ test('once removes itself, waits can time out/abort/close and ready is correlate
   assert.equal(client.pending.size,0);
   const closed=client.waitForSnapshot(()=>false);
   client.close(); await assert.rejects(closed,/gesloten/);
+});
+
+test('presence and version frames update the room and fire snapshot like a snapshot would', async () => {
+  const {client,socket}=attach();
+  const lobby={...snapshot(2), host_connected:true, players:[
+    {id:'a',name:'Ann',connected:true,ready:false,account_id:null},
+    {id:'b',name:'Bo',connected:true,ready:false,account_id:null},
+  ]};
+  socket.receive({type:'snapshot',room:lobby});
+  const before=client.room;
+  const seen=[];
+  client.on('snapshot',room=>seen.push(room));
+  const offline=client.waitForSnapshot(room=>!room.players[1].connected);
+  socket.receive({type:'presence',host_connected:true,players:[{id:'b',connected:false,ready:false}]});
+  assert.equal((await offline).players[1].connected,false);
+  assert.equal(seen.length,1);
+  assert.equal(client.room,seen[0]);
+  assert.notEqual(client.room,before,'a new room object, as with a snapshot');
+  assert.equal(before.players[1].connected,true,'the previous room is left as it was');
+  assert.equal(client.room.players[0],before.players[0],'unchanged players stay the same objects');
+  assert.equal(client.room.version,2,'presence never changes the version');
+  assert.equal(client.room.public_state,before.public_state);
+  socket.receive({type:'presence',host_connected:false,players:[{id:'a',connected:true,ready:true},{id:'stranger',connected:true,ready:true}]});
+  assert.equal(client.room.host_connected,false);
+  assert.deepEqual(client.room.players.map(p=>[p.id,p.connected,p.ready]),[['a',true,true],['b',false,false]]);
+  // Only the version changed, for instance when the host updated someone else's private state.
+  socket.receive({type:'version',version:3});
+  assert.equal(client.room.version,3);
+  assert.equal(seen.length,3);
+  const pending=client.setSettings({});
+  assert.equal(socket.sent.at(-1).expected_version,3,'commands use the merged version');
+  socket.receive({type:'ack',request_id:socket.sent.at(-1).request_id});
+  await pending;
+  socket.receive({type:'version',version:'4'});
+  assert.equal(client.room.version,3,'a malformed version frame is ignored');
+  client.close();
+});
+
+test('presence and version frames are ignored until the connection has its first snapshot', async () => {
+  const client=new MiniEngine({code:'ABCDEF',token:'secret',WebSocket:Socket,baseUrl:'https://party.test',reconnectDelay:1}).connect();
+  const socket=Socket.sockets.at(-1);
+  socket.open();
+  let count=0; client.on('snapshot',()=>count++);
+  socket.receive({type:'presence',host_connected:true,players:[]});
+  socket.receive({type:'version',version:5});
+  assert.equal(client.room,null);
+  assert.equal(count,0);
+  socket.receive({type:'snapshot',room:snapshot(2)});
+  socket.close();
+  await new Promise(resolve=>setTimeout(resolve,20));
+  const next=Socket.sockets.at(-1);
+  next.open();
+  // A reconnect keeps the old room until the new connection's snapshot; frames wait for it.
+  next.receive({type:'version',version:9});
+  assert.equal(client.room.version,2);
+  next.receive({type:'snapshot',room:snapshot(4)});
+  next.receive({type:'version',version:5});
+  assert.equal(client.room.version,5);
+  assert.equal(count,3);
+  client.close();
 });
 
 test('room sessions keep compatible keys and reject corrupt credentials', () => {
@@ -179,7 +527,7 @@ test('realtime emit is fire and forget, targeted and never queued while offline'
   const next=Socket.sockets.at(-1);
   next.open();
   next.receive({type:'snapshot', room:snapshot(3)});
-  assert.deepEqual(next.sent, [{type:'auth', token:'secret'}]);
+  assert.deepEqual(next.sent, [{type:'auth', token:'secret', features:['presence','dedupe']}]);
   client.close();
   assert.equal(client.realtime.emit('buzz'), false);
 });

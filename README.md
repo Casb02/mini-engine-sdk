@@ -28,7 +28,7 @@ npm install @casb02/mini-engine-sdk
 
 ```sh
 npm install github:Casb02/mini-engine-sdk           # latest main
-npm install github:Casb02/mini-engine-sdk#v0.7.2    # a release tag
+npm install github:Casb02/mini-engine-sdk#v0.8.0    # a release tag
 ```
 
 Requires Node.js 22+. The package ships the ESM client (`dist/`), one bundled declaration file (`types/`), the `create-mini-game` scaffolder (`bin/`) and the AI agent skills (`skills/`).
@@ -64,6 +64,7 @@ npx -p @casb02/mini-engine-sdk create-mini-game --help
 | `buzzer` | Who presses first after the signal? | `client.realtime` presses ranked by the engine's `ts`, a 150 ms window, false starts, the host deciding with `setState` |
 | `beurten` | Take turns rolling a die; a 1 loses the turn's points. | A turn order, dice thrown by the host, players who leave, the offline skip after 30 seconds |
 | `leeg` | A bare start: lobby, start, one example move and an end. | The smallest complete loop of action → referee → state |
+| `quiz-regels` | The quiz, with its rules written as one definition (Mini Engine 0.10+). | [`defineGame`](#rules-as-one-definition-definegame): pure rules, `runGame` as the referee, `testGame` in the tests (the scaffold adds a copy of the SDK as `types/mini-engine.js` for them) |
 
 Every template declares `host_modes: ["playing", "tv"]` with `playing` as the default, and contains `manifest.json`, the role pages, `assets/app.js` (views and the host's referee), `assets/logic.js` (pure rules) with `tests/logic.test.mjs`, `assets/room.js` (session, connection, room code, lobby), `assets/texts.js` (every word, Dutch or English), `assets/style.css`, `assets/icon.svg`, a README in the chosen language, `jsconfig.json` with `types/`, and `.meignore`. With `--look mini-engine-ui` the [MiniEngineUI](skills/mini-engine-ui/SKILL.md) kit is copied to `assets/ui/` and applied with the chosen theme (`kalk`, `nacht`, `vilt` or `studio`).
 
@@ -174,16 +175,76 @@ Game metadata can declare `supports_late_join: false` when its rules cannot admi
 | `lifecycle('running' / 'finished' / 'lobby')` | Host lifecycle update. |
 | `award(playerId,achievementId)` | Host of a browser-host game: grant a declared achievement (Mini Engine 0.5, see [Achievements](#achievements)). |
 | `realtime` | Ephemeral events and values (Mini Engine 0.5, see [Realtime](#realtime)). |
+| `timers` | Room timers the server keeps: `set(id,ms,data?)` and `clear(id)` for the host, `get(id)` and `remaining(id)` for everyone (Mini Engine 0.10, see [Timers and the server clock](#timers-and-the-server-clock)). |
+| `clock` | The server's clock on this device: `now()`, `remaining(deadline)`, `offset`, `rtt`, `synced` (Mini Engine 0.10). |
 | `request(type,payload={})` | Raw correlated request, resolves with ack. |
 | `close()` | Stop automatic retries, reject outstanding requests/waiters and forget realtime values. |
 
-Events: `snapshot` receives the projected room itself, `action` the attributed host-runtime action envelope, `status` one of `connecting/connected/reconnecting/disconnected`, `error` an Error with server code, `closed` the terminal reason, `throttled` `{dropped}` when the engine dropped realtime messages of this connection, and `achievement` `{player_id,achievement}` when someone in the room earns an achievement. `client.room` holds the latest snapshot and `client.connected` becomes true only after authentication produces a snapshot. Snapshot generic parameters are `MiniEngine<PublicState,Settings,PrivateState>`.
+Events: `snapshot` receives the projected room itself, `action` the attributed host-runtime action envelope, `status` one of `connecting/connected/reconnecting/disconnected`, `error` an Error with server code, `closed` the terminal reason, `throttled` `{dropped}` when the engine dropped realtime messages of this connection, `achievement` `{player_id,achievement}` when someone in the room earns an achievement, and `timer` `{id,deadline,data}` on the host when one of the room's timers ran out (Mini Engine 0.10). `client.room` holds the latest snapshot and `client.connected` becomes true only after authentication produces a snapshot. Snapshot generic parameters are `MiniEngine<PublicState,Settings,PrivateState>`.
 
-Server-runtime mutations send a fresh projected snapshot before their success ack. An ack carries correlation, not state. Presence/readiness can change without a version increment. Subscribe to snapshots instead of assuming every snapshot has a new version. Role projections determine which private fields are present.
+Server-runtime mutations send a fresh projected snapshot before their success ack. An ack carries correlation, not state. Presence, readiness and timers can change without a version increment. Subscribe to snapshots instead of assuming every snapshot has a new version. Role projections determine which private fields are present.
+
+Since SDK 0.8 the client asks for less traffic at `auth` (`features: ['presence', 'dedupe']`). Mini Engine 0.10+ then sends a small `presence` frame (`PresenceUpdate`) when only presence or readiness changed, skips a snapshot your room already equals, and sends a `version` frame (`VersionUpdate`) when only `version` changed, for example on the display when the host updated one player's private state. The SDK merges these frames into a new `client.room` and emits `snapshot` as if a full snapshot came, so game code needs no change: `room` is always the full projection for your role, `version` included, and a phone that locks no longer costs the whole room a snapshot. An older engine ignores the field and keeps sending full snapshots. Consequences: a snapshot that would be identical to `client.room` is not sent, also not before the ack of your own command (a player action in a browser-host game, or `ready()` when you were already ready), so wait for a state with `waitForSnapshot(predicate)`, not for "the next snapshot"; and an unchanged `room` no longer fires `snapshot` again.
+
+Treat `client.room` and everything in it as read-only. After a small frame the SDK makes a new `room` object but shares the parts that did not change with the previous one: `public_state`, `private_state`, `settings`, `config`, `you` and the `players` entries that stayed the same. Two `snapshot` events can therefore hand you the same nested objects, and a change you make in place (`room.players.sort(…)`, `reverse()`, `splice()`, assigning to `public_state`) shows up in the next `room` too. Copy first: `[...room.players].sort(…)`.
 
 Outstanding commands reject on disconnect or timeout. Transient closures reconnect with bounded exponential backoff and fresh authentication; the SDK **never automatically replays commands**. After an uncertain result, inspect the latest snapshot. For an intentional retry of the same server-runtime action, reuse its explicit `actionId` (1–64 characters); server deduplication is scoped to actor and round and retains its last 256 ids. Host-runtime action acknowledgements confirm delivery to the host queue, not durable gameplay processing.
 
+Before its first snapshot the engine can refuse a connection with an `error` without `request_id`. Two refusals are transient: `auth_timeout`, when `auth` arrived after the engine's five seconds (a page whose main thread was busy as the socket opened, such as a slow phone still parsing a large script), and `internal_error`. After those the client reconnects with the same backoff and emits no `error`, except once after five in a row (with that code), so a game can tell the player that connecting does not work yet, for example on a link with round trips over five seconds; it keeps trying, and a connection that gets its snapshot starts the count again. Any other refusal (`unauthorized`, `room_not_found`, …) emits `error`, sets status `disconnected` and stops retrying. Up to SDK 0.7 `auth_timeout` stopped the client too.
+
+A client waiting out the backoff tries again at once when the page comes back into view, such as a phone that was locked. Back in view with a connection that still looks open, it sends a `ping`, which every engine acknowledges. Without an answer within three round trips as last measured on that connection (`auth` to the first snapshot, a clock ping or an earlier check), at least 4 s and at most 15 s, it closes that socket and connects again at once: after a phone was unlocked a socket can look open and be dead, and its close event can take a minute. Coming back into view never connects within the cooldown after `rate_limit`, never opens a second socket (`visibilitychange` and `pageshow` together count once), and does nothing after `close()` or a final close; the `pagehide`/`pageshow` pattern with `close()` and `resume()` keeps working.
+
 `MiniEngineError` exposes `.code` and optional HTTP `.status`. Explicitly handle errors from returned promises. An `error` event does not consume a rejected request promise.
+
+## Rules as one definition: defineGame
+
+Since SDK 0.8. Game pages load the SDK the engine serves, and Mini Engine 0.10 is the first to serve SDK 0.8: a game that uses `runGame` needs a server with Mini Engine 0.10 or later. `me game upload` and `me doctor` warn when the server is older. A host-runtime game can write its rules as pure functions, `(state, move) → next state`, and leave the host loop to the SDK. The rules never touch the network, the DOM, `Math.random()` or the clock, so a unit test plays them without an engine, and the same object could later run on a server.
+
+```js
+// assets/logic.js: imports nothing at runtime, so Node loads it too.
+/** @type {import('/sdk/mini-engine.js').GameDefinition<{ votes: Record<string, boolean>, open: boolean, deadline: number }>} */
+export default {
+  setup: ctx => ({ votes: {}, open: true, deadline: ctx.timer('close', 60_000) }),
+  actions: {
+    vote(state, data, ctx) {
+      if (!state.open) return ctx.reject('closed');
+      if (typeof data.yes !== 'boolean') return ctx.reject('bad_vote');
+      state.votes[ctx.actor] = data.yes;            // change the draft, or return a new state
+    },
+  },
+  on: { timer: (state, timer, ctx) => { state.open = false; ctx.finish(); } },
+  view: {
+    public: state => ({ open: state.open, count: Object.keys(state.votes).length }),   // required
+    player: (state, playerId) => (playerId in state.votes ? { yes: state.votes[playerId] } : undefined),
+  },
+};
+```
+
+```js
+// assets/app.js, on every page
+import { runGame } from '/sdk/mini-engine.js';
+import rules from './logic.js';
+const game = runGame(client, rules, { onError: showError });
+game.onReject(({ action, reason }) => showError(new Error(`${action}: ${reason}`)));
+yesButton.onclick = () => game.act('vote', { yes: true }); // a player's action, or the host's own move
+```
+
+| Export | Behavior |
+| --- | --- |
+| `defineGame(def)` | Checks `{gameData?, setup, actions?, commands?, view, on?}` and returns it, typed (`GameDefinition<State, Settings, Data>`). `view.public` is required, so nothing is public by accident; `public: state => state` makes the whole state public. `runGame` and `testGame` call it themselves. |
+| `runGame(client, def, {onError?, loadGameData?, now?})` | On the host page the referee; on other pages a thin sender. Returns `{act(name, data?), command(name, data?), onReject(fn), state, privateState(), stop()}`. `state` is a frozen copy. |
+| `testGame(def, {players?, hostPlayerId?, settings?, gameData?, set?, seed?, now?, strict?})` | Plays the same steps synchronously on a fake clock: `start()`, `act(seat, name, data?)`, `command(name, data?)`, `advance(ms, {away?})`, `join(player)`, `leave(seat)`, `changeSettings(settings)`, `view(seat \| null)`, `update()`, plus `state`, `status`, `timers` and `awards`. |
+| `GameRejection` | `{reason, action, details}`: what `ctx.reject(reason, details?)` throws, what `testGame` throws, and what `onReject` receives. |
+
+- **Rules.** `setup(ctx)` returns the first state when the room runs without one. `actions[name](state, data, ctx)` handles a seat's move (`ctx.actor`), `commands[name]` a host button (players cannot send those), `on.timer`, `on.join`, `on.leave` and `on.settings` the rest. A rule gets a JSON draft: change it and return nothing, or return a new state. A refusal (`ctx.reject`) or an exception leaves the state, the generator, the timers and the effects as they were. `ctx.reject` throws: a `try`/`catch` around it in a rule swallows the refusal. `data` is always an object (anything else arrives as `{}`; data nested more than 64 levels is refused as `invalid_data`); check every field.
+- **Bugs.** A rule that throws refuses the move as `error`; a hook (`on.*`) that throws is rolled back; a `setup` that throws ends the game like `ctx.reject` there. Each goes to `onError` once per step, and the game goes on: seats, settings and the due timer are settled anyway, so a broken hook does not run again for the same event.
+- **ctx.** `actor`, `players`, `hostPlayerId`, `settings`, `gameData` (what `def.gameData(raw, {set})` made of data.json or the room's set; loaded once), `set`, `now`, `random()` and `shuffle(list)` (sfc32, seeded with `crypto.getRandomValues` at setup and stored in `host_state`), `reject(reason, details?)`, `timer(id, ms, data?)` (returns the due time) and `clearTimer(id)`, `award(playerId, achievementId)` and `finish()`. `ctx.now` is the host's clock when the step runs, so a timer step can be late; in `testGame` a timer step runs at the timer's own due time, and `advance(ms, {away: true})` plays a host that was away (the clock jumps first, then the overdue timers fire).
+- **Views.** `view.public(state, ctx)` becomes `public_state`, `view.player(state, playerId, ctx)` becomes `player_states[playerId]` for each seat in the room (`undefined`: nothing). A view must handle every state, also right after a seat left (the state may still name a player `ctx.players` no longer has). One that throws does not stop the game: that layer keeps what was published before, and `onError` hears it once; `testGame` computes every view after every step, so a test finds it first. `host_state` belongs to the runtime: `{me: 1, state, rng, seq, token, seats, settings, timers, effects}`, the whole state included, so a state counts about twice against the 64 KiB limit.
+- **The host loop.** Actions, the host's own moves, commands, timers and snapshot syncs run one at a time in one queue, each on the latest snapshot. After `version_conflict`, `invalid_request` (a seat left between reading and writing) or an unsure write (`disconnected`, `not_connected`, `request_timeout`, `closed`), the step waits for a newer snapshot and runs again on it, at most three times. Every write carries its own `token`; when one of a step's writes turns out to have landed after all, that write counts and none is applied twice. A reloaded host page continues from `host_state`, also when `runGame` starts after the first snapshot; overdue timers fire at once.
+- **Effects.** `award` and `finish` are stored in `host_state` with the step that made them and run after it is published, and again after a lost connection or a host reload while the room is still `running`. An award twice is harmless: the engine answers `already_earned` and tells the room only once. Guests are skipped; `not_eligible` and `rate_limit` are quiet.
+- **What the host tab does not do.** Timers run on the host page with `setTimeout`: while that tab is closed, reloading or held in the background by the browser, they wait (a countdown on the phones keeps running), and the overdue ones fire when it is back. Actions that were queued in a host tab that reloads are lost; players send them again. Stopping the referee (`stop()`) ends writes and effects.
+- **Refusals.** The host sends `{action, reason, details}` on the realtime channel `me:reject` to that player only, within the engine's 2 KiB per message (`reason` cut to 64 characters, `details` dropped when too large); `game.onReject` there accepts it only from the host. Like all realtime it can be lost; the state is the truth. Bugs and failed publishes go to `onError` (the player hears `error` or `failed`).
+- **Determinism.** Keys are sorted on every step, so a rule sees the same order before and after a reload. `testGame` (with `strict`, the default) makes `Math.random()`, `Date.now()`, `Date()`, `new Date()` without arguments and `performance.now()` throw inside rules and views, and checks that every published state is JSON within 64 KiB.
 
 ## Realtime
 
@@ -226,6 +287,44 @@ Loss and ordering:
 - Realtime may lose messages under load: a slow receiver skips realtime frames and keeps its state up to date. There is no ordering relative to snapshots and acks. When order matters, as with buzzers, sort by `ts` instead of arrival.
 - Never let a realtime message be the only record of something that counts. Decide on the host (or the server), then publish the outcome in the room state.
 - Values survive reconnects: after the first snapshot of a new connection the engine sends the current values, and `onValue` handlers fire for what changed in the meantime. Values set while disconnected are not sent later. A player's values disappear when they leave or are removed; all values disappear when the room closes or expires or the engine restarts. `close()` forgets the local copy.
+
+## Timers and the server clock
+
+Needs Mini Engine 0.10. The server keeps the deadlines, so a countdown runs the same on every phone and the TV, and it does not stop when the host tab stalls, sleeps or reloads. The host sets a timer; the snapshot carries its deadline in server time; when it runs out the server marks it `fired` and tells the host.
+
+```js
+// Host, inside the queue: put the time on the question first, then open it. A host that drops out in
+// between leaves a timer for a question that is not open, which its data makes harmless.
+await client.timers.set('answer', 20_000, { question: 3 }); // the same id replaces the timer
+await publish(room, { ...game, phase: 'answering', question: 3 });
+
+// Host: time is up. Right after the snapshot that shows fired: true; once per client, confirmed by the SDK.
+client.on('timer', ({ id, data }) => enqueue(() => closeQuestion(id, data)));
+
+// Everyone: count down on the server clock, never on Date.now().
+const timer = client.room?.timers?.answer;      // { deadline, data, fired }
+const left = client.timers.remaining('answer'); // ms, 0 once it ran out, undefined without that timer
+const same = timer && client.clock.remaining(timer.deadline);
+```
+
+| Member | Behavior |
+| --- | --- |
+| `timers.set(id,ms,data=null)` | Host of a browser-host game: (re)arm a timer that runs out `ms` after the engine receives this. Resolves with the ack, after the snapshot that shows it. `ms` is rounded; 1 s to 7 days. |
+| `timers.clear(id)` | Host: remove a timer, running or fired. An unknown id still acks. |
+| `timers.get(id)` | The timer in `client.room.timers`, or `undefined`. |
+| `timers.remaining(id)` | ms left by `client.clock`; 0 once it ran out; `undefined` when the room has no such timer. |
+| `clock.now()` | Server time in ms since the Unix epoch, estimated on this device. `Date.now()` until the first measurement. A correction of the device clock under a second does not move it; a bigger jump (such as a device that slept) follows the device clock until the next measurement, which comes right away. |
+| `clock.remaining(deadline)` | ms until a server time such as `timer.deadline`; never below 0. |
+| `clock.offset` / `clock.rtt` / `clock.synced` | Server minus device clock in ms; the round trip of the measurement in use (`null` before the first); whether one arrived. |
+
+- **The snapshot is the source.** `room.timers` lists every timer by id, for every role, as `{deadline, data, fired}`; a room without timers has no `timers` field. A fired timer stays, with `fired: true`, until the host clears or replaces it or a new lobby starts.
+- **At least once, once per client.** The engine sends `timer.fired` when a timer runs out and again after the first snapshot of every new host connection until the host confirms it, so a frozen tab, a half-open connection, a replaced session or an engine restart cannot lose it. The SDK confirms it by itself (`timer.ack`) right after the `timer` event and passes each one (per id and deadline) on once per client (one `MiniEngine`, normally one page). After a reload it can come again: make the step idempotent by phase like every host step, and let the host also move on when a snapshot shows `fired: true` in a phase that still waits for it. When a reloaded host sees an open question without a timer for it, it sets the timer again.
+- **Tag a timer with `data`.** Put the question or turn it belongs to in `data` (at most 256 bytes of JSON, public to every role) and check it against your state when it fires and when you draw the countdown, so a timer from an earlier question never closes the current one.
+- **Limits.** Only the host of a browser-host game sets timers; players, the display and server-runtime rooms get `forbidden`. Ids are 1–64 of `A–Z a–z 0–9 _ . : -`. At most 16 timers per room, fired ones included; when the room is full, a new id pushes out the confirmed fired timer that ran out first (never one the host did not confirm), otherwise the command fails with `timer_limit`. Timers count toward the normal command budget; the engine's HTTP routes for timers allow 60 per minute per address.
+- **Rounds and restarts.** `lifecycle('lobby')` clears every timer; `running` and `finished` keep them. `realtime.reset()` does not touch them. Deadlines survive an engine restart; one that ran out while the engine was down fires right after loading. A running timer keeps its room alive, but at most 72 hours after the room's last activity: the room expires twelve hours after its last activity or after the deadline of its last timer, whichever is later, and never more than 72 hours after its last activity. A command or a connected page counts as activity, so a turn of up to three days works while every phone is locked.
+- **Versions.** Timers never change `room.version`, so they never conflict with `setState`. Do not drop snapshots whose version did not change.
+
+The clock measures nothing until a game uses it: reading `client.clock` in any way, or a snapshot with a timer, starts it. It then sends five pings right after each connection and one every 30 seconds. Each ping's ack carries the server time `ts`; the offset is `ts − (sent + rtt / 2)`, and the measurement with the lowest round trip of the last eight on that connection wins. Its error is at most `clock.rtt / 2`: typically 5–50 ms on wifi or 4G, under a millisecond on the same computer. The offset is kept against the device's monotonic clock, so a small correction of the device clock does not move `clock.now()`. When the wall clock and the monotonic clock drift more than a second apart since the best measurement, one of them jumped, most often because the device slept: `clock.now()` then follows the wall clock and the clock measures again right away, as it also does when the page becomes visible again (`visibilitychange`, `pageshow`). A new measurement that cannot be true together with the best one starts the window over, and a ping slower than five seconds does not count. Clock pings are not pending commands and never produce `error` events. Against an engine before 0.10 the acks have no `ts`: then `clock.synced` stays `false` and `clock.now()` is `Date.now()`.
 
 ## Achievements
 
@@ -395,7 +494,7 @@ const data = { questions: [{ question: 'Wie is dit?', image: media.url }] };
 
 ## Releasing
 
-Bump `version` in `package.json`, merge, then tag: `git tag v0.7.2 && git push origin v0.7.2`. The [publish workflow](.github/workflows/publish.yml) runs the full check and publishes the tag to GitHub Packages with the repository's own `GITHUB_TOKEN`; the tag must match the package version.
+Bump `version` in `package.json`, merge, then tag: `git tag v0.8.0 && git push origin v0.8.0`. The [publish workflow](.github/workflows/publish.yml) runs the full check and publishes the tag to GitHub Packages with the repository's own `GITHUB_TOKEN`; the tag must match the package version.
 
 ## Sessions and distribution
 

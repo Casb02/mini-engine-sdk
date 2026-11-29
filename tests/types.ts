@@ -1,4 +1,4 @@
-import { ApiClient, MiniEngine, type Account, type AccountAchievement, type AchievementEarned, type Ack, type GameInfo, type Manifest, type MediaItem, type MediaList, type MediaRequest, type MediaUpload, type ActionPayloads, type Json, type JsonCompatible, type Realtime, type RealtimeFrom, type RoomSet, type SavedSet, type SetKind, type SetSchema, type SetSummary, type Snapshot } from '@casb02/mini-engine-sdk';
+import { ApiClient, MiniEngine, type Account, type AccountAchievement, type AchievementEarned, type Ack, type GameInfo, type Manifest, type MediaItem, type MediaList, type MediaRequest, type MediaUpload, type ActionPayloads, type Json, type JsonCompatible, type Realtime, type RealtimeFrom, type RoomSet, type SavedSet, type SetKind, type SetSchema, type SetSummary, type Snapshot, type Clock, type RoomTimer, type TimerFired, type Timers, type PresenceUpdate, type VersionUpdate } from '@casb02/mini-engine-sdk';
 const api = new ApiClient({ baseUrl: 'http://localhost:3000', accountToken: 'secret' });
 void api.createRoom({ game_id: 'vote', config: { host_mode: 'moderator' } });
 // 0.5.2: the creating device is the TV and has no seat.
@@ -205,3 +205,71 @@ void api.requestMediaSpace();
 void api.requestMediaSpace({ message: 500 });
 const removed: Promise<null> = api.deleteMedia('0123456789abcdef0123456789abcdef');
 void removed;
+// Engine 0.10: room timers and the server clock.
+const clock: Clock = client.clock;
+const serverNow: number = clock.now();
+const left: number = clock.remaining(serverNow + 1000);
+const accuracy: number | null = clock.rtt === null ? null : clock.rtt / 2;
+const synced: boolean = clock.synced;
+void left; void accuracy; void synced; void clock.offset;
+const timers: Timers = client.timers;
+void timers.set('answer', 20_000, { question: 3 }).then((ack: Ack) => { const ts: number | undefined = ack.ts; void ts; });
+void timers.set('turn', 60_000);
+void timers.clear('answer');
+const timer: RoomTimer | undefined = client.room?.timers?.answer ?? timers.get('answer');
+if (timer) { const deadline: number = timer.deadline; const fired: boolean = timer.fired; const data: Json = timer.data; void deadline; void fired; void data; }
+const remaining: number | undefined = timers.remaining('answer');
+void remaining;
+const offTimer = client.on('timer', (fired: TimerFired) => { const id: string = fired.id; const at: number = fired.deadline; void id; void at; });
+offTimer();
+// @ts-expect-error timer data must be JSON
+void timers.set('answer', 1000, () => 1);
+// @ts-expect-error the deadline is set by the server
+void timers.set('answer', { deadline: 1 });
+// @ts-expect-error the clock is read-only
+client.clock.offset = 5;
+// Engine 0.10+: the small frames the client merges into `room` itself.
+const presence: PresenceUpdate = { type: 'presence', host_connected: true, players: [{ id: 'p1', connected: false, ready: true }] };
+const versionOnly: VersionUpdate = { type: 'version', version: 4 };
+void presence; void versionOnly;
+
+// 0.8: rules as one definition; the SDK runs the host loop.
+import { GameRejection, defineGame, runGame, testGame, type GameDefinition, type GameSeatContext, type RunningGame } from '@casb02/mini-engine-sdk';
+interface Tally { open: boolean; votes: Record<string, boolean>; deadline: number }
+const tallyGame = defineGame<Tally, { prompt: string }>({
+  setup: ctx => ({ open: true, votes: {}, deadline: ctx.timer('close', 30_000) }),
+  actions: {
+    vote(state, data, ctx) {
+      const seat: string = ctx.actor; void seat;
+      if (!state.open) ctx.reject('closed');
+      if (typeof data.yes !== 'boolean') return ctx.reject('bad_vote', { got: data.yes ?? null });
+      state.votes[ctx.actor] = data.yes;
+    },
+    reset: state => ({ ...state, votes: {} }),
+  },
+  commands: { close: (state, _data, ctx) => { const prompt: string = ctx.settings.prompt; void prompt; ctx.finish(); return { ...state, open: false }; } },
+  view: { public: state => ({ open: state.open, count: Object.keys(state.votes).length }), player: (state, id) => state.votes[id] },
+  on: { timer: (state, timer) => { const id: string = timer.id; void id; state.open = false; }, leave: (state, ctx) => { delete state.votes[ctx.actor]; } },
+});
+const typedDefinition: GameDefinition<Tally, { prompt: string }> = tallyGame;
+void typedDefinition;
+const running: RunningGame<Tally> = runGame(client, tallyGame, { onError: error => { const message: string = error.message; void message; } });
+void running.act('vote', { yes: true });
+const current: Tally | null = running.state; void current;
+const mine: { yes: boolean } | null = running.privateState<{ yes: boolean }>(); void mine;
+running.onReject(rejection => { const reason: string = rejection.reason; const isRejection: boolean = rejection instanceof GameRejection; void reason; void isRejection; });
+const tested = testGame(tallyGame, { players: ['dani', { id: 'sander', name: 'Sander' }], settings: { prompt: 'Ja?' }, seed: 'feest' });
+const started: Tally = tested.start(); void started;
+tested.advance(30_000);
+tested.advance(60_000, { away: true });
+const seen: Json = tested.view('dani').public_state; void seen;
+declare const seatContext: GameSeatContext<{ prompt: string }>;
+const pickedOne: number[] = seatContext.shuffle([1, 2, 3]); void pickedOne;
+// @ts-expect-error settings keep their type
+void testGame(tallyGame, { settings: { prompt: 1 } });
+// @ts-expect-error a rule returns the state or nothing
+defineGame<Tally>({ setup: () => ({ open: true, votes: {}, deadline: 0 }), actions: { vote: () => 42 } });
+// @ts-expect-error setup is required
+defineGame<Tally>({ actions: {} });
+// @ts-expect-error view.public is required, so nothing is public by accident
+defineGame<Tally>({ setup: () => ({ open: true, votes: {}, deadline: 0 }), view: { player: () => undefined } });
