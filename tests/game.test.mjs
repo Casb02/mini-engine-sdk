@@ -15,6 +15,10 @@ test('testGame lives in the test entry, not in the bundle the engine serves to e
   assert.equal(forTests.defineGame, defineGame);
   assert.equal(forTests.MiniEngine, MiniEngine);
   assert.match(await readFile(new URL('../dist/mini-engine-test.js', import.meta.url), 'utf8'), /from "\.\/mini-engine\.js"/);
+  // No helpers as exports of the bundle: only the core that needs this runtime, frozen, under a name that says it is internal.
+  for (const helper of ['openedEnvelope', 'gameInternals', 'json', 'freeze']) assert.equal(helper in browser, false, helper);
+  assert.deepEqual(Object.keys(browser.__internals), ['play', 'project']);
+  assert.ok(Object.isFrozen(browser.__internals));
   let rejection;
   try { testGame({ setup: ctx => ctx.reject('nope'), view: { public: state => state } }).start(); } catch (error) { rejection = error; }
   assert.ok(rejection instanceof GameRejection, 'a refusal from testGame is the GameRejection of the bundle');
@@ -129,6 +133,21 @@ test('strict tests refuse the clocks, Math.random and state that is not JSON', (
   assert.throws(() => start(() => ({ n: NaN })), /state\.n is NaN/);
   assert.throws(() => start(() => ({ big: 'x'.repeat(70000) })), /bytes; the engine allows 65536/);
   assert.deepEqual(start(() => ({ b: 1, a: { d: 1, c: undefined } })), { a: { d: 1 }, b: 1 });
+});
+
+test('a state nests as deep as the engine takes it: host_state at most 64 levels, with the state one level down', () => {
+  // As the engine's json_depth: arrays and objects in one another, a scalar is 0.
+  const depthOf = value => (value !== null && typeof value === 'object' ? 1 + Math.max(0, ...Object.values(value).map(depthOf)) : 0);
+  const nested = depth => Array.from({ length: depth }).reduce(inner => [inner], 1);
+  const deep = { setup: () => ({ deep: nested(62) }), actions: { nest: (_state, data) => ({ deep: nested(data.levels - 1) }) }, view: { public: () => ({}) } };
+  for (const strict of [true, false]) {
+    const game = testGame(deep, { strict });
+    assert.equal(depthOf(game.start()), 63, 'the deepest state');
+    assert.equal(depthOf(game.update().host_state), 64, 'is the deepest host_state the engine takes');
+    assert.throws(() => game.act('p1', 'nest', { levels: 64 }), /RangeError: state\.deep\S* nests more than 63 levels deep\.$/, 'one more the engine refuses');
+    assert.equal(depthOf(game.state), 63, 'and it is not kept');
+    assert.throws(() => testGame({ ...deep, setup: () => ({ deep: nested(63) }) }, { strict }).start(), /RangeError: state\.deep\S* nests more than 63 levels deep\.$/);
+  }
 });
 
 test('action data: __proto__ stays a plain key, and data that nests too deep is refused as invalid_data', () => {

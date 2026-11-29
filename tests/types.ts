@@ -238,7 +238,7 @@ void presence; void versionOnly;
 import { GameRejection, defineGame, runGame, testGame, type GameDefinition, type GameSeatContext, type RunningGame } from '@casb02/mini-engine-sdk';
 import { testGame as testGameFromEntry, type GameTest } from '@casb02/mini-engine-sdk/test';
 // @ts-expect-error the runtime's internals are not part of the API
-import { gameInternals } from '@casb02/mini-engine-sdk';
+import { __internals } from '@casb02/mini-engine-sdk';
 // @ts-expect-error nor are its stored shapes
 import type { Stored } from '@casb02/mini-engine-sdk/test';
 interface Tally { open: boolean; votes: Record<string, boolean>; deadline: number }
@@ -281,4 +281,4 @@ defineGame<Tally>({ actions: {} });
 defineGame<Tally>({ setup: () => ({ open: true, votes: {}, deadline: 0 }), view: { player: () => undefined } });
 const sameTestGame: typeof testGame = testGameFromEntry;
 const typedTest: GameTest<Tally, { prompt: string }> = testGameFromEntry(tallyGame, { settings: { prompt: 'Ja?' } });
-void sameTestGame; void typedTest; void gameInternals;
+void sameTestGame; void typedTest; void __internals;

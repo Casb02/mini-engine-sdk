@@ -1,5 +1,7 @@
 import { ApiClient, MiniEngineError } from './api.js';
-import { openedEnvelope, type MiniEngine } from './client.js';
+import type { MiniEngine } from './client.js';
+import { MAX_SEAL_DEPTH, MAX_STATE_BYTES, MAX_STATE_DEPTH, MAX_SUBMISSION_BYTES, SEAL_KEY, byteLength, bytes, dataOf, draw, freeze, isObject, json, namedSeats, same, seedOf } from './internal.js';
+import { openedEnvelope } from './envelope.js';
 import type { Json, Lifecycle, Player, RoomSealed, RoomSet, SealedOptions, SealedReason, StateUpdate } from './types.js';
 
 /** Action data as a rule receives it: always an object. Anything else a player sent arrives as `{}`. */
@@ -154,7 +156,6 @@ type Rule = (state: Json, ...args: never[]) => unknown;
 /** @internal */
 export type AnyDefinition = GameDefinition<never, never, never>;
 
-const MAX_STATE_BYTES = 65536;
 /** The engine's limit for one realtime message's data. */
 const MAX_REALTIME_BYTES = 2048;
 const HOOKS = ['join', 'leave', 'settings', 'timer', 'sealed'];
@@ -165,81 +166,9 @@ const SEAL_OPTIONS = ['players', 'ms', 'data', 'reveal', 'once', 'max_bytes'];
 const MIN_SEAL_MS = 1000;
 const MAX_SEAL_MS = 604800000;
 const MAX_SEAL_DATA_BYTES = 256;
-/** As the engine: a submission or envelope data nests at most this many arrays and objects deep. */
-const MAX_SEAL_DEPTH = 64;
-/** At most this many bytes per submission, and the default share of each seat. */
-const MAX_SUBMISSION_BYTES = 8192;
-/** Envelope keys the runtime gives; it clears such an envelope itself once `on.sealed` ran. */
-const SEAL_KEY = 'me:';
 const REJECTED = 'me:reject';
 const checked = new WeakSet<object>();
-const isObject = (value: unknown): value is Record<string, unknown> => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 const toError = (error: unknown): Error => (error instanceof Error ? error : new Error(String(error)));
-const byteLength = (value: unknown): number => new TextEncoder().encode(JSON.stringify(value)).length;
-
-/**
- * A JSON copy with sorted keys, so rules see the same key order before and after a reload. Refuses what JSON cannot hold
- * (TypeError) and arrays and objects nested more than `max` levels deep (RangeError).
- */
-function json(value: unknown, path: string, depth = 0, max = 65): Json {
-  if (value === null || typeof value === 'string' || typeof value === 'boolean') return value;
-  if (typeof value === 'number' && Number.isFinite(value)) return value;
-  if (depth >= max) throw new RangeError(`${path} nests more than ${max} levels deep.`);
-  if (Array.isArray(value)) return value.map((item, index) => {
-    if (item === undefined) throw new TypeError(`${path}[${index}] is undefined; use null.`);
-    return json(item, `${path}[${index}]`, depth + 1, max);
-  });
-  if (isObject(value) && [Object.prototype, null].includes(Object.getPrototypeOf(value))) {
-    // fromEntries defines every key as an own property, `__proto__` included, so data never reaches a prototype.
-    return Object.fromEntries(Object.keys(value).sort().filter(key => value[key] !== undefined).map(key => [key, json(value[key], `${path}.${key}`, depth + 1, max)]));
-  }
-  const kind = typeof value === 'object' ? value.constructor?.name ?? 'object' : String(value);
-  throw new TypeError(`${path} is ${kind}: state holds only plain objects, arrays, strings, finite numbers, booleans and null.`);
-}
-function same(a: unknown, b: unknown): boolean {
-  if (a === b) return true;
-  if (Array.isArray(a) || Array.isArray(b)) return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((item, index) => same(item, b[index]));
-  if (!isObject(a) || !isObject(b)) return false;
-  const keys = Object.keys(a);
-  return keys.length === Object.keys(b).length && keys.every(key => Object.hasOwn(b, key) && same(a[key], b[key]));
-}
-function freeze<T>(value: T): T {
-  if (value && typeof value === 'object' && !Object.isFrozen(value)) {
-    Object.freeze(value);
-    for (const item of Object.values(value)) freeze(item);
-  }
-  return value;
-}
-/** Action data as a rule gets it; throws a TypeError for data JSON cannot hold or that nests too deep. */
-const dataOf = (value: unknown): GameActionData => (isObject(value) ? json(value, 'data') as GameActionData : {});
-
-/** sfc32: small, fast and fine for party games; its four words are the stored state. */
-function draw(rng: number[]): number {
-  const [a = 0, b = 0, c = 0, d = 0] = rng;
-  const t = (((a + b) | 0) + d) | 0;
-  rng[0] = (b ^ (b >>> 9)) >>> 0;
-  rng[1] = (c + (c << 3)) >>> 0;
-  rng[2] = ((((c << 21) | (c >>> 11)) + t) | 0) >>> 0;
-  rng[3] = (d + 1) >>> 0;
-  return (t >>> 0) / 4294967296;
-}
-/** Four words from any seed (cyrb128), warmed up so nearby seeds do not start alike. */
-function seedOf(seed: number | string | number[]): number[] {
-  let rng: number[];
-  if (Array.isArray(seed)) rng = seed.map(word => word >>> 0);
-  else {
-    const text = String(seed);
-    let [h1, h2, h3, h4] = [1779033703, 3144134277, 1013904242, 2773480762];
-    for (let i = 0; i < text.length; i++) {
-      const k = text.charCodeAt(i);
-      h1 = h2 ^ Math.imul(h1 ^ k, 597399067); h2 = h3 ^ Math.imul(h2 ^ k, 2869860233);
-      h3 = h4 ^ Math.imul(h3 ^ k, 951274213); h4 = h1 ^ Math.imul(h4 ^ k, 2716044179);
-    }
-    rng = [h1, h2, h3, h4].map(word => word >>> 0);
-  }
-  for (let i = 0; i < 15; i++) draw(rng);
-  return rng;
-}
 function randomWords(): number[] {
   const words = new Uint32Array(4);
   if (globalThis.crypto?.getRandomValues) globalThis.crypto.getRandomValues(words);
@@ -256,11 +185,6 @@ function decode(value: unknown): Stored | null {
   if (!isObject(decoded.sealed)) delete decoded.sealed;
   return decoded;
 }
-/** The seats a pending envelope names that are still at the table. */
-const namedSeats = (pending: PendingSeal, env: Env): string[] => {
-  const seats = env.players.map(player => player.id);
-  return pending.start.players ? pending.start.players.filter(player => seats.includes(player)) : seats;
-};
 /** An envelope that opens with nothing: no seat left to hand in, or the engine refused it. */
 const emptyEnvelope = (id: string, pending: PendingSeal, players: string[], reason: GameSealed['reason'], error?: string): GameSealed =>
   freeze({ ...openedEnvelope(id, json(pending.start.data ?? null, `sealed ${id} data`), reason, {}, players), ...(error ? { error } : {}) });
@@ -339,7 +263,7 @@ function apply(env: Env, work: Work, action: string, actor: string | null, call:
   try {
     const draft = json(work.state, 'state');
     const result = call(draft, context(env, work, action, actor));
-    work.state = json(result === undefined ? draft : result, 'state');
+    work.state = json(result === undefined ? draft : result, 'state', 0, MAX_STATE_DEPTH);
     return { rejection: null, fault: null };
   } catch (error) {
     Object.assign(work, { rng: saved.rng, timers: saved.timers, effects: work.effects.slice(0, saved.effects), sealed: saved.sealed });
@@ -446,8 +370,6 @@ function project(def: AnyDefinition, stored: Stored, env: Env, previous?: { publ
   }
   return { layers: { public_state, host_state: stored as unknown as Json, player_states }, faults };
 }
-const bytes = (update: { public_state: unknown; host_state?: unknown; player_states?: unknown }): number =>
-  byteLength({ public: update.public_state, host: update.host_state ?? null, players: update.player_states ?? {} });
 
 /** Check the shape of a game definition once and return it, typed. `runGame` and `testGame` call it themselves. */
 export function defineGame<State, Settings = Record<string, Json>, Data = null>(definition: GameDefinition<State, Settings, Data>): GameDefinition<State, Settings, Data> {
@@ -822,6 +744,7 @@ export function runGame<State, Settings = Record<string, Json>, Data = null, Pri
 
 /**
  * @internal The pure core, for the SDK's own test entry (`@casb02/mini-engine-sdk/test`, which holds `testGame`), so that entry
- * shares one copy of it, and of `GameRejection`, with this bundle. Not part of the API: it can change in any release.
+ * shares one copy of it, and of `GameRejection`, with this bundle. Not part of the API: it can change in any release. Only what
+ * needs this runtime; the stateless helpers the test entry takes from `internal.ts`, which the bundle does not export.
  */
-export const gameInternals = { json, same, freeze, play, project, bytes, byteLength, dataOf, seedOf, namedSeats, MAX_STATE_BYTES, MAX_SUBMISSION_BYTES, MAX_SEAL_DEPTH, SEAL_KEY };
+export const __internals = Object.freeze({ play, project });

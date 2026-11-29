@@ -1,4 +1,5 @@
 import { endpoint, MiniEngineError, normalizeCode } from './api.js';
+import { openedEnvelope } from './envelope.js';
 import type { AchievementEarned, Ack, AttentionChange, ActionEnvelope, Clock, ConnectionStatus, Json, Lifecycle, MutableRoomConfig, Realtime, RealtimeEmitOptions, RealtimeEventHandler, RealtimeFrom, RealtimeThrottled, RealtimeValueHandler, RoomSealed, RoomTimer, SealedOptions, SealedRevealed, SealedRounds, Snapshot, StateUpdate, TimerFired, Timers } from './types.js';
 
 export interface SocketLike {
@@ -414,10 +415,6 @@ function remember(set: Set<string>, key: string): boolean {
   set.add(key);
   if (set.size > 1024) set.delete(set.values().next().value as string);
   return true;
-}
-/** @internal What opened in an envelope: every submission, the seats that were to hand in and those that did not. */
-export function openedEnvelope<R>(id: string, data: Json, reason: R, entries: Record<string, Json>, players: readonly string[]) {
-  return { id, data, reason, entries, players: [...players], missing: players.filter(player => !Object.hasOwn(entries, player)) };
 }
 function listen<F>(map: Map<string, Set<F>>, name: string, fn: F): () => void {
   if (!map.has(name)) map.set(name, new Set());

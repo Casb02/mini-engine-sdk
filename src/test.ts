@@ -1,10 +1,12 @@
 // The SDK for tests and Node: everything of the browser bundle (`./mini-engine.js`, which it imports, so both share one copy of the
 // runtime and of `GameRejection`), plus `testGame`. Game pages never load it: the engine serves only `/sdk/mini-engine.js`.
-import { GameRejection, MiniEngineError, defineGame, gameInternals } from './mini-engine.js';
+import { GameRejection, MiniEngineError, __internals, defineGame } from './mini-engine.js';
 import type { AnyDefinition, Env, GameActionData, GameDefinition, Json, Lifecycle, PendingSeal, Player, RoomSealed, RoomSet, SealedReason, Step, Stored } from './mini-engine.js';
+// Stateless helpers and limits: this entry carries its own copy, the bundle does not export them.
+import { MAX_SEAL_DEPTH, MAX_STATE_BYTES, MAX_SUBMISSION_BYTES, SEAL_KEY, byteLength, bytes, dataOf, freeze, json, namedSeats, same, seedOf } from './internal.js';
 export * from './mini-engine.js';
 
-const { json, same, freeze, play, project, bytes, byteLength, dataOf, seedOf, namedSeats, MAX_STATE_BYTES, MAX_SUBMISSION_BYTES, MAX_SEAL_DEPTH, SEAL_KEY } = gameInternals;
+const { play, project } = __internals;
 
 export interface GameTestOptions<Settings = Record<string, Json>> {
   /** Seats by id, or as players; default `['p1', 'p2']`. Every seat counts as connected and ready. */
