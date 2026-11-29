@@ -1,11 +1,32 @@
 import { ApiClient, MiniEngineError } from './api.js';
 import type { MiniEngine } from './client.js';
-import type { Json, Lifecycle, Player, RoomSet, StateUpdate } from './types.js';
+import type { Json, Lifecycle, Player, RoomSealed, RoomSet, SealedOptions, SealedReason, StateUpdate } from './types.js';
 
 /** Action data as a rule receives it: always an object. Anything else a player sent arrives as `{}`. */
 export type GameActionData = { readonly [key: string]: Json | undefined };
 /** A timer that is due: the id and data given to `ctx.timer`. */
 export interface GameTimer { id: string; data: Json }
+/** How a rule starts a sealed envelope with `ctx.seal`: the options of `client.sealed.start`, without `key` (the runtime sets it). */
+export type GameSealOptions = Omit<SealedOptions, 'key'>;
+/**
+ * An envelope that opened, as `on.sealed` gets it. Seat ids are those of `ctx.players`. `reason` is `'failed'` when the engine
+ * refused to start it for good (no room left, too many envelopes, an engine before 0.11): then `error` has the engine's code,
+ * nobody handed in and `onError` heard it too. Every seat it named that left before it started makes it open with nothing.
+ */
+export interface GameSealed {
+  id: string;
+  /** The `data` given to `ctx.seal`. */
+  data: Json;
+  reason: SealedReason | 'failed';
+  /** With `reason: 'failed'`: the engine's error code, such as `sealed_limit`. */
+  error?: string;
+  /** Every submission by seat. */
+  entries: Readonly<Record<string, Json>>;
+  /** The seats that were to hand in, without those who left. */
+  players: readonly string[];
+  /** The seats in `players` that did not hand in (the deadline passed, or the host opened it early). */
+  missing: readonly string[];
+}
 /** What a view may read. Nothing in it changes during one step. */
 export interface GameViewContext<Settings = Record<string, Json>, Data = null> {
   /** The seated players now, the host's own seat included when it plays along. */
@@ -36,6 +57,14 @@ export interface GameContext<Settings = Record<string, Json>, Data = null> exten
   /** Start (or restart) timer `id`: `on.timer` gets it after `ms`. Returns the due time, for a deadline in the state. */
   timer(id: string, ms: number, data?: Json): number;
   clearTimer(id: string): void;
+  /**
+   * Start sealed envelope `id` once this step is published (engine 0.11+): the seats hand in with `game.submit`, the server keeps
+   * every submission from everyone, the host included, until all handed in, the deadline passes or `ctx.reveal(id)`, and then
+   * `on.sealed` gets them all. Sealing an id again starts it over, empty. Safe to repeat after a reload of the host page.
+   */
+  seal(id: string, options?: GameSealOptions): void;
+  /** Open envelope `id` now, with what is in it, once this step is published; `on.sealed` follows. Does nothing for an envelope this game is not waiting for. */
+  reveal(id: string): void;
   /** Grant a declared achievement once this step is published. Guests are skipped. */
   award(playerId: string, achievementId: string): void;
   /** End the game (`lifecycle('finished')`) once this step is published. */
@@ -63,6 +92,8 @@ export interface GameHooks<State, Settings = Record<string, Json>, Data = null> 
   settings?(state: State, ctx: GameContext<Settings, Data>): GameResult<State>;
   /** A timer from `ctx.timer` is due. */
   timer?(state: State, timer: GameTimer, ctx: GameContext<Settings, Data>): GameResult<State>;
+  /** An envelope from `ctx.seal` opened; it runs once per envelope, also when the host page reloads in between. */
+  sealed?(state: State, envelope: GameSealed, ctx: GameContext<Settings, Data>): GameResult<State>;
 }
 /** A game as deterministic rules: the SDK runs the host loop around them (`runGame`), or a test does (`testGame`). */
 export interface GameDefinition<State = Json, Settings = Record<string, Json>, Data = null> {
@@ -95,26 +126,47 @@ export class GameRejection extends Error {
 // ---- The pure core: the same steps for runGame, testGame and a later server runtime. ----
 
 type Effect = { id: string; type: 'award'; player_id: string; achievement_id: string } | { id: string; type: 'finish' };
-/** `host_state` as the runtime writes it. `token` names the write; `effects` are those of the last step that had any. */
-interface Stored { me: 1; state: Json; rng: number[]; seq: number; token: string; seats: string[]; settings: Json; timers: Record<string, { at: number; data: Json }>; effects: Effect[] }
-interface Env { players: readonly Player[]; hostPlayerId: string | null; settings: Json; gameData: unknown; set: RoomSet | null; now: number }
+/** What a `ctx.seal` asks the engine for: its start (with this `key`, so a repeat changes nothing) and, after `ctx.reveal`, to open it. */
+interface PendingSeal { key: string; start: { players?: string[]; ms?: number; data: Json; reveal: 'host' | 'all'; once: boolean; max_bytes?: number }; open?: boolean }
+/**
+ * `host_state` as the runtime writes it. `token` names the write; `effects` are those of the last step that had any. `sealed`: the
+ * envelopes the game waits for, left out when there are none.
+ */
+interface Stored { me: 1; state: Json; rng: number[]; seq: number; token: string; seats: string[]; settings: Json; timers: Record<string, { at: number; data: Json }>; effects: Effect[]; sealed?: Record<string, PendingSeal> }
+/** `sealed`: the room's envelopes as the host sees them, or `null` when it has none. */
+interface Env { players: readonly Player[]; hostPlayerId: string | null; settings: Json; gameData: unknown; set: RoomSet | null; now: number; sealed: Readonly<Record<string, RoomSealed>> | null }
 type Step =
   | { kind: 'setup'; seed: number[] }
   | { kind: 'action' | 'command'; name: string; actor: string | null; data: GameActionData }
   | { kind: 'timer' }
-  | { kind: 'sync' };
+  | { kind: 'sync' }
+  /** The engine refused the start of a pending envelope for good: settle it as failed. */
+  | { kind: 'sealfail'; id: string; key: string; error: string };
 /** `effects`: new in this step. `faults`: exceptions of rules and hooks, rolled back; the step itself goes on. */
 interface Outcome { stored: Stored; effects: Effect[]; changed: boolean; rejection: GameRejection | null; faults: Error[] }
 type NewEffect = { type: 'award'; player_id: string; achievement_id: string } | { type: 'finish' };
-interface Work { state: Json; rng: number[]; timers: Stored['timers']; effects: NewEffect[] }
+/** `seq` is that of the step being played; `seals` numbers its `ctx.seal` calls, for their keys. */
+interface Work { state: Json; rng: number[]; timers: Stored['timers']; effects: NewEffect[]; sealed: Record<string, PendingSeal>; seq: number; seals: number }
 type Rule = (state: Json, ...args: never[]) => unknown;
 type AnyDefinition = GameDefinition<never, never, never>;
 
 const MAX_STATE_BYTES = 65536;
 /** The engine's limit for one realtime message's data. */
 const MAX_REALTIME_BYTES = 2048;
-const HOOKS = ['join', 'leave', 'settings', 'timer'];
+const HOOKS = ['join', 'leave', 'settings', 'timer', 'sealed'];
 const NAME = /^[A-Za-z0-9_.-]{1,64}$/;
+/** Envelope ids, as the engine allows them. */
+const SEAL_NAME = /^[A-Za-z0-9_.:-]{1,64}$/;
+const SEAL_OPTIONS = ['players', 'ms', 'data', 'reveal', 'once', 'max_bytes'];
+const MIN_SEAL_MS = 1000;
+const MAX_SEAL_MS = 604800000;
+const MAX_SEAL_DATA_BYTES = 256;
+/** As the engine: a submission or envelope data nests at most this many arrays and objects deep. */
+const MAX_SEAL_DEPTH = 64;
+/** At most this many bytes per submission, and the default share of each seat. */
+const MAX_SUBMISSION_BYTES = 8192;
+/** Envelope keys the runtime gives; it clears such an envelope itself once `on.sealed` ran. */
+const SEAL_KEY = 'me:';
 const REJECTED = 'me:reject';
 const checked = new WeakSet<object>();
 const isObject = (value: unknown): value is Record<string, unknown> => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -193,7 +245,37 @@ function decode(value: unknown): Stored | null {
   if (!isObject(value) || value.me !== 1 || !Array.isArray(value.rng) || value.rng.length !== 4 || typeof value.seq !== 'number') return null;
   if (!Array.isArray(value.seats) || !isObject(value.timers)) return null;
   const stored = value as unknown as Stored;
-  return { ...stored, token: typeof stored.token === 'string' ? stored.token : '', effects: Array.isArray(stored.effects) ? stored.effects : [] };
+  const decoded: Stored = { ...stored, token: typeof stored.token === 'string' ? stored.token : '', effects: Array.isArray(stored.effects) ? stored.effects : [] };
+  if (!isObject(decoded.sealed)) delete decoded.sealed;
+  return decoded;
+}
+/** How many arrays and objects deep a JSON value nests; a scalar is 0. Iterative, as the engine counts. */
+function depthOf(value: unknown): number {
+  let deepest = 0;
+  const stack: [unknown, number][] = [[value, 0]];
+  while (stack.length) {
+    const [item, depth] = stack.pop()!;
+    if (item === null || typeof item !== 'object') continue;
+    deepest = Math.max(deepest, depth + 1);
+    for (const child of Array.isArray(item) ? item : Object.values(item)) stack.push([child, depth + 1]);
+  }
+  return deepest;
+}
+/** The seats a pending envelope names that are still at the table. */
+const namedSeats = (pending: PendingSeal, env: Env): string[] => {
+  const seats = env.players.map(player => player.id);
+  return pending.start.players ? pending.start.players.filter(player => seats.includes(player)) : seats;
+};
+/** An envelope that opens with nothing: no seat left to hand in, or the engine refused it. */
+const emptyEnvelope = (id: string, pending: PendingSeal, players: string[], reason: GameSealed['reason'], error?: string): GameSealed =>
+  freeze({ id, data: json(pending.start.data ?? null, `sealed ${id} data`), reason, ...(error ? { error } : {}), entries: {}, players: [...players], missing: [...players] });
+/** The `sealed` field of a stored state: only when the game waits for an envelope, so other games publish what they always did. */
+const sealedOf = (work: Work): Pick<Stored, 'sealed'> => (Object.keys(work.sealed).length ? { sealed: work.sealed } : {});
+/** An envelope as `on.sealed` gets it, from the host's view of the room. */
+function envelopeOf(id: string, live: RoomSealed): GameSealed {
+  const entries = json(live.entries ?? {}, `sealed ${id}`) as Record<string, Json>;
+  const players = live.players.map(String);
+  return freeze({ id, data: json(live.data ?? null, `sealed ${id} data`), reason: live.reason ?? 'host', entries, players, missing: players.filter(player => !Object.hasOwn(entries, player)) });
 }
 
 function context(env: Env, work: Work, action: string, actor: string | null): GameSeatContext<Json, unknown> {
@@ -220,6 +302,34 @@ function context(env: Env, work: Work, action: string, actor: string | null): Ga
       return at;
     },
     clearTimer(id: string): void { delete work.timers[id]; },
+    seal(id: string, options: GameSealOptions = {}): void {
+      const fail = (message: string): never => { throw new TypeError(`ctx.seal: ${message}`); };
+      if (typeof id !== 'string' || !SEAL_NAME.test(id)) fail(`id "${id}" must be 1–64 of A–Z a–z 0–9 _ . : -`);
+      if (!isObject(options)) fail(`${id} takes an object of options.`);
+      for (const key of Object.keys(options)) if (!SEAL_OPTIONS.includes(key)) fail(`${id} has no option "${key}"; use ${SEAL_OPTIONS.join(', ')}.`);
+      const { players, ms, data = null, reveal = 'host', once = false, max_bytes: maxBytes } = options;
+      if (players !== undefined && (!Array.isArray(players) || !players.length || players.some(player => typeof player !== 'string'))) fail(`${id}.players must be a list of one or more seat ids.`);
+      if (players && new Set(players).size !== players.length) fail(`${id}.players names a seat twice.`);
+      const stranger = players?.find(player => !env.players.some(seat => seat.id === player));
+      if (stranger !== undefined) fail(`${id}.players names ${stranger}, who has no seat in ctx.players.`);
+      if (maxBytes !== undefined && (!Number.isInteger(maxBytes) || maxBytes < 1 || maxBytes > MAX_SUBMISSION_BYTES)) fail(`${id}.max_bytes must be a whole number from 1 to ${MAX_SUBMISSION_BYTES}.`);
+      if (ms !== undefined && (typeof ms !== 'number' || !Number.isFinite(ms) || Math.round(ms) < MIN_SEAL_MS || Math.round(ms) > MAX_SEAL_MS)) fail(`${id}.ms must be ${MIN_SEAL_MS} to ${MAX_SEAL_MS} (1 s to 7 days).`);
+      if (reveal !== 'host' && reveal !== 'all') fail(`${id}.reveal is 'host' or 'all'.`);
+      if (typeof once !== 'boolean') fail(`${id}.once must be true or false.`);
+      if (depthOf(data) > MAX_SEAL_DEPTH) fail(`${id}.data nests more than ${MAX_SEAL_DEPTH} levels deep.`);
+      const value = json(data, `seal ${id} data`);
+      if (byteLength(value) > MAX_SEAL_DATA_BYTES) fail(`${id}.data is more than ${MAX_SEAL_DATA_BYTES} bytes; every role sees it, so keep it small.`);
+      const start: PendingSeal['start'] = { data: value, reveal, once };
+      if (maxBytes !== undefined) start.max_bytes = maxBytes;
+      if (players) start.players = [...players];
+      if (ms !== undefined) start.ms = Math.round(ms);
+      // Unique within the round (a new lobby clears every envelope), the same when a step is tried again.
+      work.sealed[id] = { key: `me:${work.seq}.${work.seals++}`, start };
+    },
+    reveal(id: string): void {
+      const pending = Object.hasOwn(work.sealed, id) ? work.sealed[id] : undefined;
+      if (pending && !pending.open) work.sealed[id] = { ...pending, open: true };
+    },
     award(playerId: string, achievementId: string): void {
       work.effects.push({ type: 'award', player_id: String(playerId), achievement_id: String(achievementId) });
     },
@@ -232,14 +342,14 @@ function context(env: Env, work: Work, action: string, actor: string | null): Ga
  * effects of that rule; the exception comes back as `fault`, never thrown.
  */
 function apply(env: Env, work: Work, action: string, actor: string | null, call: (draft: Json, ctx: GameSeatContext<Json, unknown>) => unknown): { rejection: GameRejection | null; fault: Error | null } {
-  const saved = { rng: [...work.rng], timers: { ...work.timers }, effects: work.effects.length };
+  const saved = { rng: [...work.rng], timers: { ...work.timers }, effects: work.effects.length, sealed: { ...work.sealed } };
   try {
     const draft = json(work.state, 'state');
     const result = call(draft, context(env, work, action, actor));
     work.state = json(result === undefined ? draft : result, 'state');
     return { rejection: null, fault: null };
   } catch (error) {
-    Object.assign(work, { rng: saved.rng, timers: saved.timers, effects: work.effects.slice(0, saved.effects) });
+    Object.assign(work, { rng: saved.rng, timers: saved.timers, effects: work.effects.slice(0, saved.effects), sealed: saved.sealed });
     return error instanceof GameRejection ? { rejection: error, fault: null } : { rejection: null, fault: toError(error) };
   }
 }
@@ -249,7 +359,7 @@ function play(def: AnyDefinition, stored: Stored | null, env: Env, step: Step): 
   const seats = env.players.map(player => player.id);
   const faults: Error[] = [];
   if (step.kind === 'setup') {
-    const work: Work = { state: null, rng: [...step.seed], timers: {}, effects: [] };
+    const work: Work = { state: null, rng: [...step.seed], timers: {}, effects: [], sealed: {}, seq: 1, seals: 0 };
     const result = apply(env, work, 'setup', null, (_draft, ctx) => {
       const first = (def.setup as unknown as (ctx: unknown) => unknown)(ctx);
       if (first === undefined) throw new TypeError('setup(ctx) returned nothing; return the first state.');
@@ -258,11 +368,11 @@ function play(def: AnyDefinition, stored: Stored | null, env: Env, step: Step): 
     if (result.fault) faults.push(result.fault);
     const failed = result.rejection ?? (result.fault ? new GameRejection('error', { action: 'setup' }) : null);
     const effects = failed ? [] : work.effects.map((effect, index) => ({ ...effect, id: `1.${index}` }));
-    const next: Stored = { me: 1, state: work.state, rng: work.rng, seq: 1, token: '', seats, settings: json(env.settings, 'settings'), timers: work.timers, effects };
+    const next: Stored = { me: 1, state: work.state, rng: work.rng, seq: 1, token: '', seats, settings: json(env.settings, 'settings'), timers: work.timers, effects, ...(failed ? {} : sealedOf(work)) };
     return { stored: next, effects, changed: !failed, rejection: failed, faults };
   }
   if (!stored) throw new Error('This room has no game state yet.');
-  const work: Work = { state: stored.state, rng: [...stored.rng], timers: { ...stored.timers }, effects: [] };
+  const work: Work = { state: stored.state, rng: [...stored.rng], timers: { ...stored.timers }, effects: [], sealed: { ...(stored.sealed ?? {}) }, seq: stored.seq + 1, seals: 0 };
   const on = (def.on ?? {}) as Record<string, Rule | undefined>;
   // A hook that refuses or throws changes nothing; seats, settings and the due timer are settled anyway, so it does not run again.
   const hook = (action: string, actor: string | null, call: (draft: Json, ctx: GameSeatContext<Json, unknown>) => unknown) => {
@@ -272,6 +382,21 @@ function play(def: AnyDefinition, stored: Stored | null, env: Env, step: Step): 
   for (const id of stored.seats) if (!seats.includes(id) && on.leave) hook('leave', id, (draft, ctx) => on.leave!(draft, ctx as never));
   for (const id of seats) if (!stored.seats.includes(id) && on.join) hook('join', id, (draft, ctx) => on.join!(draft, ctx as never));
   if (!same(stored.settings, env.settings) && on.settings) hook('settings', null, (draft, ctx) => on.settings!(draft, ctx as never));
+  // An envelope the game waits for opened: settled once, in the order they opened, like a due timer. One that has not started
+  // and whose seats all left opens with nothing, as the engine opens a started one; one the engine refused for good, as failed.
+  const settled: [string, GameSealed, number][] = [];
+  for (const [id, pending] of Object.entries(work.sealed)) {
+    const live = env.sealed && Object.hasOwn(env.sealed, id) ? env.sealed[id] : undefined;
+    if (step.kind === 'sealfail' && step.id === id && step.key === pending.key) settled.push([id, emptyEnvelope(id, pending, namedSeats(pending, env), 'failed', step.error), 0]);
+    else if (live?.key === pending.key) {
+      if (live.status === 'revealed') settled.push([id, envelopeOf(id, live), live.revealed_at ?? 0]);
+    } else if (!namedSeats(pending, env).length) settled.push([id, emptyEnvelope(id, pending, [], 'complete'), 0]);
+  }
+  settled.sort(([a, , x], [b, , y]) => x - y || (a < b ? -1 : 1));
+  for (const [id, envelope] of settled) {
+    delete work.sealed[id];
+    if (on.sealed) hook('sealed', null, (draft, ctx) => on.sealed!(draft, envelope as never, ctx as never));
+  }
   let rejection: GameRejection | null = null;
   if (step.kind === 'action' || step.kind === 'command') {
     const rules = ((step.kind === 'action' ? def.actions : def.commands) ?? {}) as unknown as Record<string, Rule>;
@@ -293,7 +418,7 @@ function play(def: AnyDefinition, stored: Stored | null, env: Env, step: Step): 
   }
   const seq = stored.seq + 1;
   const effects = work.effects.map((effect, index) => ({ ...effect, id: `${seq}.${index}` }));
-  const next: Stored = { me: 1, state: work.state, rng: work.rng, seq, token: '', seats, settings: json(env.settings, 'settings'), timers: work.timers, effects: effects.length ? effects : stored.effects };
+  const next: Stored = { me: 1, state: work.state, rng: work.rng, seq, token: '', seats, settings: json(env.settings, 'settings'), timers: work.timers, effects: effects.length ? effects : stored.effects, ...sealedOf(work) };
   const bare = (value: Stored) => ({ ...value, seq: 0, token: '' });
   const changed = effects.length > 0 || !same(bare(stored), bare(next));
   return { stored: changed ? next : stored, effects, changed, rejection, faults };
@@ -372,6 +497,12 @@ export interface RunningGame<State, Private = Json> {
   act(name: string, data?: Json): Promise<void>;
   /** A host button: runs `commands[name]` on the host. Other pages get a `GameRejection` (`host_only`). */
   command(name: string, data?: Json): Promise<void>;
+  /**
+   * Hand in this seat's submission for envelope `id` (engine 0.11+), on any page with a seat, the host's own included. It goes to
+   * the server, not through the host, so nobody sees it before the envelope opens. Resolves when the server has it; the engine's
+   * refusals (`sealed_closed`, `sealed_submitted`, …) reject.
+   */
+  submit(id: string, value: Json): Promise<void>;
   /** Refusals of this page's own moves; on the host also a failed `setup`. Returns an unsubscribe function. */
   onReject(fn: (rejection: GameRejection) => void): () => void;
   /** A frozen copy of the whole current state on the host page; `null` elsewhere. */
@@ -453,7 +584,49 @@ export function runGame<State, Settings = Record<string, Json>, Data = null, Pri
    * lost connection or a reload, as long as the room runs. Awards are idempotent on the server; `finish` only runs while running.
    */
   const done = new Set<string>();
+  /**
+   * The envelopes the state waits for: start what the engine does not have yet (with the key, so a repeat after a reload changes
+   * nothing) and open what `ctx.reveal` asked for; clear an envelope this runtime started once `on.sealed` handled it, because the
+   * engine keeps an open envelope until it is cleared. Driven by the snapshot, like effects. A start the engine refuses for good
+   * is reported once and settled as `failed`, so the game never waits for it forever.
+   */
+  const sealing = new Set<string>();
+  const sealFailed = new Set<string>();
+  const runSeals = () => {
+    const room = client.room;
+    const stored = decode(room?.host_state);
+    if (stopped || !room || room.you.role !== 'host' || room.status !== 'running' || !stored) return;
+    const waiting = stored.sealed ?? {};
+    const once = (mark: string, call: () => Promise<unknown>, failed?: (code: string) => void) => {
+      if (sealing.has(mark) || sealFailed.has(mark)) return;
+      sealing.add(mark);
+      call().then(() => { sealing.delete(mark); }, error => {
+        sealing.delete(mark);
+        if (UNSURE.has(codeOf(error))) return;
+        sealFailed.add(mark);
+        report(error);
+        failed?.(codeOf(error) || 'failed');
+      });
+    };
+    for (const [id, live] of Object.entries(room.sealed ?? {})) {
+      if (live?.status === 'revealed' && live.key?.startsWith(SEAL_KEY) && !Object.hasOwn(waiting, id)) once(`clear:${id}:${live.started_at}`, () => client.sealed.clear(id));
+    }
+    for (const [id, pending] of Object.entries(waiting)) {
+      const live = room.sealed && Object.hasOwn(room.sealed, id) ? room.sealed[id] : undefined;
+      if (live?.key !== pending.key) {
+        // Seats that left since the rule ran are no longer at the table. With none left the next step opens it with nothing.
+        const seats = new Set(room.players.map(player => player.id));
+        const start = { ...pending.start, key: pending.key };
+        if (start.players) start.players = start.players.filter(player => seats.has(player));
+        if (start.players ? !start.players.length : !seats.size) continue;
+        once(`start:${pending.key}`, () => client.sealed.start(id, start), error => {
+          void enqueue(() => step({ kind: 'sealfail', id, key: pending.key, error }));
+        });
+      } else if (pending.open && live.status === 'sealed') once(`reveal:${pending.key}`, () => client.sealed.reveal(id));
+    }
+  };
   const runEffects = async () => {
+    runSeals();
     const room = client.room;
     const stored = decode(room?.host_state);
     if (stopped || !room || room.status !== 'running' || !stored) return;
@@ -515,6 +688,7 @@ export function runGame<State, Settings = Record<string, Json>, Data = null, Pri
         env = {
           players: freeze(room.players.map(player => ({ ...player }))), hostPlayerId: room.host_player_id ?? null,
           settings: freeze(json(room.settings, 'settings')), gameData: data, set: room.set ? freeze({ ...room.set }) : null, now: now(),
+          sealed: room.sealed ? freeze(json(room.sealed, 'sealed')) as unknown as Record<string, RoomSealed> : null,
         };
         outcome = play(def, stored, env, setup ? { kind: 'setup', seed: seedOf(randomWords()) } : input);
       } catch (error) {
@@ -626,6 +800,9 @@ export function runGame<State, Settings = Record<string, Json>, Data = null, Pri
       if (!isHost()) return Promise.reject(new GameRejection('host_only', { action: name }));
       return move('command', name, client.room?.you.player_id ?? null, data, 'page');
     },
+    submit(id: string, value: Json): Promise<void> {
+      return client.sealed.submit(id, value).then(() => {});
+    },
     onReject(fn) {
       listeners.add(fn);
       return () => { listeners.delete(fn); };
@@ -694,12 +871,33 @@ export interface GameTest<State, Settings = Record<string, Json>> {
   /** A seat leaves or is removed. */
   leave(playerId: string): State | null;
   changeSettings(settings: Settings): State | null;
-  /** What a seat sees (`public_state` and its `private_state`), or the shared screen with `null`. */
-  view(playerId: string | null): { public_state: Json; private_state?: Json };
+  /** What a seat sees (`public_state` and its `private_state`, and `sealed` when the room has envelopes), or the shared screen with `null`. */
+  view(playerId: string | null): { public_state: Json; private_state?: Json; sealed?: Record<string, RoomSealed> };
+  /** The room's envelopes as the host sees them, as the engine keeps them (engine 0.11+): who handed in, and every submission once open. */
+  readonly sealed: Readonly<Record<string, RoomSealed>>;
+  /**
+   * A seat hands in for envelope `id`, as `game.submit` does. Throws a `MiniEngineError` with the engine's code when the engine would
+   * refuse it (`sealed_not_found`, `forbidden`, `sealed_closed`, `sealed_submitted`, `invalid_request`, `rate_limit`, `sealed_too_large`).
+   * The last seat to hand in opens it, and `on.sealed` runs.
+   */
+  submit(playerId: string, id: string, value: Json): State | null;
+  /** The host opens envelope `id` now, as `client.sealed.reveal` does, and `on.sealed` runs. */
+  reveal(id: string): State | null;
   /** What the host would publish now: `public_state`, `host_state` and `player_states`. */
   update(): { public_state: Json; host_state: Json; player_states: Record<string, Json> };
 }
 
+/** One envelope as the engine keeps it, in a test. Every opened envelope counts as confirmed, as the SDK does that by itself. */
+interface TestEnvelope {
+  players: string[]; entries: Map<string, Json>; submits: Map<string, number>; max_bytes: number; deadline: number | null; reveal: 'host' | 'all'; once: boolean;
+  data: Json; key: string | null; started_at: number; revealed_at: number | null; reason: SealedReason | null;
+}
+/** The engine's limits for envelopes. */
+const MAX_SEALED = 8;
+const MAX_SEALED_BYTES = 65536;
+/** The smallest share a new envelope gives a seat, or what was asked when less. */
+const MIN_SUBMISSION_BYTES = 64;
+const MAX_SUBMITS = 20;
 const seatOf = (player: string | (Partial<Player> & { id: string })): Player => {
   const base = typeof player === 'string' ? { id: player } : player;
   return { name: base.id, connected: true, ready: true, account_id: null, ...base };
@@ -745,7 +943,74 @@ export function testGame<State, Settings = Record<string, Json>, Data = null>(de
   let status: Lifecycle = 'lobby';
   let stored: Stored | null = null;
   const awards: { player_id: string; achievement_id: string }[] = [];
-  const env = (): Env => ({ players: freeze(players.map(player => ({ ...player }))), hostPlayerId, settings, gameData, set, now });
+  // The room's envelopes, kept as the engine keeps them.
+  const envelopes = new Map<string, TestEnvelope>();
+  const refuse = (code: string, message: string): never => { throw new MiniEngineError(message, code); };
+  const complete = (envelope: TestEnvelope) => envelope.players.every(player => envelope.entries.has(player));
+  const open = (envelope: TestEnvelope, reason: SealedReason) => { envelope.revealed_at = now; envelope.reason = reason; };
+  /** What an envelope holds of the room's 64 KiB: every seat's share, sealed or open, until it is cleared, as the engine counts. */
+  const reservedOf = (envelope: TestEnvelope) => envelope.max_bytes * envelope.players.length;
+  const sealedView = (seat: string | null, host: boolean): Record<string, RoomSealed> => Object.fromEntries([...envelopes].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([id, envelope]) => {
+    const view: RoomSealed = {
+      status: envelope.revealed_at === null ? 'sealed' : 'revealed', players: [...envelope.players], submitted: envelope.players.filter(player => envelope.entries.has(player)),
+      max_bytes: envelope.max_bytes, deadline: envelope.deadline, reveal: envelope.reveal, once: envelope.once, data: envelope.data, key: envelope.key,
+      started_at: envelope.started_at, revealed_at: envelope.revealed_at, reason: envelope.reason,
+    };
+    if (seat !== null && envelope.entries.has(seat)) view.mine = envelope.entries.get(seat)!;
+    if (envelope.revealed_at !== null && (host || envelope.reveal === 'all')) view.entries = Object.fromEntries(envelope.entries);
+    return [id, freeze(json(view, `sealed ${id}`)) as unknown as RoomSealed];
+  }));
+  /** Start a pending envelope as the engine would, for these seats; returns the engine's code when it would refuse. */
+  const startSeal = (id: string, pending: PendingSeal, named: string[]): string | null => {
+    const previous = envelopes.get(id);
+    if (!previous && envelopes.size >= MAX_SEALED) return 'sealed_limit';
+    const wanted = pending.start.max_bytes ?? MAX_SUBMISSION_BYTES;
+    const others = [...envelopes].filter(([other]) => other !== id).reduce<number>((sum, [, envelope]) => sum + reservedOf(envelope), 0);
+    const share = Math.min(wanted, Math.floor(Math.max(0, MAX_SEALED_BYTES - others) / named.length));
+    if (share < Math.min(wanted, MIN_SUBMISSION_BYTES)) return 'sealed_too_large';
+    envelopes.set(id, {
+      players: named, entries: new Map(), submits: new Map(), max_bytes: share, deadline: pending.start.ms === undefined ? null : now + pending.start.ms,
+      reveal: pending.start.reveal, once: pending.start.once, data: pending.start.data, key: pending.key,
+      started_at: previous ? Math.max(now, previous.started_at + 1) : now, revealed_at: null, reason: null,
+    });
+    return null;
+  };
+  let settling = false;
+  /**
+   * After a published step, what runGame does: clear what on.sealed handled, start and open what the state asks for (a refused
+   * start is settled as `failed`), then one more step for what opened or has no seat left, until nothing does.
+   */
+  const settle = () => {
+    if (settling) return;
+    settling = true;
+    try {
+      for (let rounds = 0; status === 'running' && stored; rounds++) {
+        if (rounds > 1000) throw new Error('testGame: envelopes keep opening; does on.sealed open the envelope it starts?');
+        const waiting = stored.sealed ?? {};
+        for (const [id, envelope] of [...envelopes]) {
+          if (envelope.revealed_at !== null && envelope.key?.startsWith(SEAL_KEY) && !Object.hasOwn(waiting, id)) envelopes.delete(id);
+        }
+        let next: Step | null = null;
+        for (const [id, pending] of Object.entries(waiting)) {
+          if (envelopes.get(id)?.key !== pending.key) {
+            const named = namedSeats(pending, env());
+            const error = named.length ? startSeal(id, pending, named) : null;
+            if (!named.length) next ??= { kind: 'sync' };
+            if (error) next ??= { kind: 'sealfail', id, key: pending.key, error };
+            if (!named.length || error) continue;
+          }
+          const live = envelopes.get(id)!;
+          if (pending.open && live.revealed_at === null) open(live, 'host');
+          if (live.revealed_at !== null) next ??= { kind: 'sync' };
+        }
+        if (!next) return;
+        run(next);
+      }
+    } finally {
+      settling = false;
+    }
+  };
+  const env = (): Env => ({ players: freeze(players.map(player => ({ ...player }))), hostPlayerId, settings, gameData, set, now, sealed: envelopes.size ? sealedView(hostPlayerId, true) : null });
   /** Every view, for every seat; a view that throws fails the test here, not on the host page. */
   const published = () => {
     if (!stored) throw new Error('testGame: call start() first.');
@@ -771,6 +1036,7 @@ export function testGame<State, Settings = Record<string, Json>, Data = null>(de
     }
     if (outcome.faults[0]) throw outcome.faults[0];
     published();
+    settle();
     if (outcome.rejection) throw outcome.rejection;
     return stored!.state as State;
   };
@@ -799,10 +1065,17 @@ export function testGame<State, Settings = Record<string, Json>, Data = null>(de
       if (away) now = until;
       for (let fired = 0; status === 'running' && stored; fired++) {
         if (fired > 10000) throw new Error('testGame: timers keep firing; does a timer restart itself with 0 ms?');
-        const due = Math.min(...Object.values(stored.timers).map(entry => entry.at));
+        const timer = Math.min(...Object.values(stored.timers).map(entry => entry.at));
+        // An envelope opens at its deadline on the engine's clock, with what is in it.
+        const deadline = Math.min(...[...envelopes.values()].filter(envelope => envelope.revealed_at === null && envelope.deadline !== null).map(envelope => envelope.deadline!));
+        const due = Math.min(timer, deadline);
         if (!(due <= until)) break;
         now = Math.max(now, due);
-        run({ kind: 'timer' });
+        if (timer <= deadline) run({ kind: 'timer' });
+        else {
+          for (const envelope of envelopes.values()) if (envelope.revealed_at === null && envelope.deadline !== null && envelope.deadline <= now) open(envelope, 'deadline');
+          settle();
+        }
       }
       now = until;
       return (stored?.state ?? null) as State;
@@ -816,6 +1089,14 @@ export function testGame<State, Settings = Record<string, Json>, Data = null>(de
     leave(playerId) {
       if (playerId === hostPlayerId) throw new Error('testGame: the host’s own seat cannot leave.');
       players = players.filter(player => player.id !== playerId);
+      // As the engine: a sealed envelope no longer waits for that seat, and one that now has everything opens.
+      for (const envelope of envelopes.values()) {
+        if (envelope.revealed_at !== null || !envelope.players.includes(playerId)) continue;
+        envelope.players = envelope.players.filter(player => player !== playerId);
+        envelope.entries.delete(playerId);
+        envelope.submits.delete(playerId);
+        if (complete(envelope)) open(envelope, 'complete');
+      }
       return sync();
     },
     changeSettings(next) {
@@ -824,7 +1105,35 @@ export function testGame<State, Settings = Record<string, Json>, Data = null>(de
     },
     view(playerId) {
       const update = published();
-      return playerId === null ? { public_state: update.public_state } : { public_state: update.public_state, private_state: update.player_states[playerId] ?? null };
+      const seen: { public_state: Json; private_state?: Json; sealed?: Record<string, RoomSealed> } = playerId === null ? { public_state: update.public_state } : { public_state: update.public_state, private_state: update.player_states[playerId] ?? null };
+      // The seat of a host who plays along sees the envelopes as the host page does.
+      if (envelopes.size) seen.sealed = sealedView(playerId, playerId !== null && playerId === hostPlayerId);
+      return seen;
+    },
+    get sealed() { return freeze(sealedView(hostPlayerId, true)); },
+    submit(playerId, id, value) {
+      const envelope = envelopes.get(id) ?? refuse('sealed_not_found', 'Deze envelop bestaat niet.');
+      if (!envelope.players.includes(playerId)) refuse('forbidden', 'Je levert niet in voor deze envelop.');
+      if (envelope.revealed_at !== null) refuse('sealed_closed', 'Deze envelop is al open.');
+      const previous = envelope.entries.get(playerId);
+      if (previous !== undefined && value !== null && value !== undefined && same(previous, value)) return (stored?.state ?? null) as State | null;
+      const tries = envelope.submits.get(playerId) ?? 0;
+      if (tries >= MAX_SUBMITS) refuse('rate_limit', 'Je hebt te vaak ingeleverd voor deze envelop.');
+      // Every attempt counts, also one the engine refuses.
+      envelope.submits.set(playerId, tries + 1);
+      if (value === null || value === undefined) refuse('invalid_request', 'Een inzending kan niet null zijn.');
+      if (depthOf(value) > MAX_SEAL_DEPTH) refuse('invalid_request', 'Een inzending mag hoogstens 64 niveaus diep zijn.');
+      const entry = json(value, 'submission');
+      if (byteLength(entry) > envelope.max_bytes) refuse('sealed_too_large', `Een inzending in deze envelop mag hoogstens ${envelope.max_bytes} bytes zijn.`);
+      if (previous !== undefined && envelope.once) refuse('sealed_submitted', 'Je hebt al ingeleverd. Bij deze envelop kun je dat niet meer veranderen.');
+      envelope.entries.set(playerId, entry);
+      if (complete(envelope)) open(envelope, 'complete');
+      return sync();
+    },
+    reveal(id) {
+      const envelope = envelopes.get(id) ?? refuse('sealed_not_found', 'Deze envelop bestaat niet.');
+      if (envelope.revealed_at === null) open(envelope, 'host');
+      return sync();
     },
     update() { return published(); },
   };

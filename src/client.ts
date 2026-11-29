@@ -1,5 +1,5 @@
 import { endpoint, MiniEngineError, normalizeCode } from './api.js';
-import type { AchievementEarned, Ack, ActionEnvelope, Clock, ConnectionStatus, Json, Lifecycle, MutableRoomConfig, Realtime, RealtimeEmitOptions, RealtimeEventHandler, RealtimeFrom, RealtimeThrottled, RealtimeValueHandler, RoomTimer, Snapshot, StateUpdate, TimerFired, Timers } from './types.js';
+import type { AchievementEarned, Ack, ActionEnvelope, Clock, ConnectionStatus, Json, Lifecycle, MutableRoomConfig, Realtime, RealtimeEmitOptions, RealtimeEventHandler, RealtimeFrom, RealtimeThrottled, RealtimeValueHandler, RoomSealed, RoomTimer, SealedOptions, SealedRevealed, SealedRounds, Snapshot, StateUpdate, TimerFired, Timers } from './types.js';
 
 export interface SocketLike {
   readonly readyState: number;
@@ -19,7 +19,7 @@ export interface MiniEngineOptions {
 interface Pending { resolve: (ack: Ack) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }
 interface Events<P, S, V> {
   snapshot: Snapshot<P, S, V>; action: ActionEnvelope; status: ConnectionStatus; error: Error; closed: string; throttled: RealtimeThrottled;
-  achievement: AchievementEarned; timer: TimerFired;
+  achievement: AchievementEarned; timer: TimerFired; sealed: SealedRevealed;
 }
 export interface WaitOptions { timeout?: number; signal?: AbortSignal }
 const transientReasons = new Set(['host_lagged', 'heartbeat_timeout', 'rate_limit', 'server_shutdown']);
@@ -334,6 +334,27 @@ class RoomTimers implements Timers {
     return timer ? this.host.clock.remaining(timer.deadline) : undefined;
   }
 }
+class RoomSealedRounds implements SealedRounds {
+  constructor(private readonly host: { request(type: string, payload: Record<string, unknown>): Promise<Ack>; envelope(id: string): RoomSealed | undefined; readonly clock: Clock }) {}
+  start(id: string, options: SealedOptions = {}): Promise<Ack> {
+    const payload: Record<string, unknown> = { id };
+    for (const [name, value] of Object.entries(options)) if (value !== undefined) payload[name] = value;
+    if (options.ms !== undefined) {
+      if (!Number.isFinite(options.ms)) return Promise.reject(new MiniEngineError('ms must be a finite number.', 'invalid_request'));
+      payload.ms = Math.round(options.ms);
+    }
+    return this.host.request('sealed.start', payload);
+  }
+  submit(id: string, value: Json): Promise<Ack> { return this.host.request('sealed.submit', { id, value }); }
+  reveal(id: string): Promise<Ack> { return this.host.request('sealed.reveal', { id }); }
+  clear(id: string): Promise<Ack> { return this.host.request('sealed.clear', { id }); }
+  get(id: string): RoomSealed | undefined { return this.host.envelope(id); }
+  mine(id: string): Json | undefined { return this.host.envelope(id)?.mine; }
+  remaining(id: string): number | undefined {
+    const deadline = this.host.envelope(id)?.deadline;
+    return typeof deadline === 'number' ? this.host.clock.remaining(deadline) : undefined;
+  }
+}
 /** `room` with a `presence` frame merged in: `host_connected` and, per listed player, `connected` and `ready`. */
 function withPresence<P, S, V>(room: Snapshot<P, S, V>, frame: Record<string, unknown>): Snapshot<P, S, V> {
   const updates = new Map<string, Record<string, unknown>>();
@@ -374,6 +395,8 @@ export class MiniEngine<P = Json, S = Record<string, Json>, V = Json> {
   readonly realtime: Realtime;
   /** Room timers: the host sets them, every role counts down to them (engine 0.10+). */
   readonly timers: Timers;
+  /** Sealed envelopes: the host starts them, the seats they name hand in, and nobody sees a submission before they open (engine 0.11+). */
+  readonly sealed: SealedRounds;
   /** The server's clock on this device (engine 0.10+). Reading it starts the measurement: a few pings per connection, then one every 30 s. */
   readonly clock: Clock;
   private readonly live: RealtimeChannel;
@@ -381,6 +404,8 @@ export class MiniEngine<P = Json, S = Record<string, Json>, V = Json> {
   readonly #sync: ServerClock;
   /** `timer.fired` this client already passed on, as `id`␀`deadline`: the engine repeats one until it is confirmed. */
   readonly #fired = new Set<string>();
+  /** `sealed.revealed` this client already passed on, as `id`␀`started_at`. */
+  readonly #revealed = new Set<string>();
   private readonly options: MiniEngineOptions;
   private readonly listeners = new Map<string, Set<(value: never) => void>>();
   private readonly waiters = new Set<(error: Error) => void>();
@@ -403,6 +428,7 @@ export class MiniEngine<P = Json, S = Record<string, Json>, V = Json> {
     this.#sync = new ServerClock({ send: frame => this.sendRealtime(frame), connected: () => this.connected && this.socket?.readyState === 1 });
     this.clock = this.#sync;
     this.timers = new RoomTimers({ request: (type, payload) => this.request(type, payload), timer: id => { const timers = this.room?.timers; return timers && Object.hasOwn(timers, id) ? timers[id] : undefined; }, clock: this.#sync });
+    this.sealed = new RoomSealedRounds({ request: (type, payload) => this.request(type, payload), envelope: id => { const sealed = this.room?.sealed; return sealed && Object.hasOwn(sealed, id) ? sealed[id] : undefined; }, clock: this.#sync });
   }
   on<K extends keyof Events<P, S, V>>(type: K, fn: (value: Events<P, S, V>[K]) => void): () => void {
     if (!this.listeners.has(type)) this.listeners.set(type, new Set());
@@ -453,8 +479,8 @@ export class MiniEngine<P = Json, S = Record<string, Json>, V = Json> {
       try { message = JSON.parse(event.data) as Record<string, unknown>; } catch { return; }
       if (!message || typeof message !== 'object') return;
       if (this.#sync.receive(message)) return;
-      // The answer to our own timer.ack: nothing for the game.
-      if ((message.type === 'ack' || message.type === 'error') && typeof message.request_id === 'string' && message.request_id.startsWith('timer-')) return;
+      // The answer to our own timer.ack or sealed.ack: nothing for the game.
+      if ((message.type === 'ack' || message.type === 'error') && typeof message.request_id === 'string' && /^(timer|sealed)-/.test(message.request_id)) return;
       if (message.type === 'snapshot' && message.room && typeof message.room === 'object') {
         this.room = message.room as Snapshot<P, S, V>;
         const wasConnected = this.connected;
@@ -462,6 +488,7 @@ export class MiniEngine<P = Json, S = Record<string, Json>, V = Json> {
         this.attempt = 0;
         if (!wasConnected) this.#sync.connected();
         if (this.room.timers && Object.keys(this.room.timers).length) this.#sync.want();
+        if (this.room.sealed && Object.values(this.room.sealed).some(envelope => typeof envelope?.deadline === 'number')) this.#sync.want();
         if (!wasConnected) this.emit('status', 'connected');
         this.emit('snapshot', this.room);
       } else if (message.type === 'presence' || message.type === 'version') {
@@ -499,6 +526,7 @@ export class MiniEngine<P = Json, S = Record<string, Json>, V = Json> {
         }
       } else if (message.type === 'action') this.emit('action', message as unknown as ActionEnvelope);
       else if (message.type === 'timer.fired') this.#timerFired({ id: String(message.id), deadline: Number(message.deadline) || 0, data: (message.data ?? null) as Json });
+      else if (message.type === 'sealed.revealed') this.#sealedRevealed(String(message.id), Number(message.started_at) || 0);
       else if (message.type === 'rt.throttled') this.emit('throttled', { dropped: Number(message.dropped) || 0 });
       else if (message.type === 'achievement' && message.achievement && typeof message.achievement === 'object') {
         this.emit('achievement', { player_id: String(message.player_id), achievement: message.achievement as AchievementEarned['achievement'] });
@@ -532,6 +560,29 @@ export class MiniEngine<P = Json, S = Record<string, Json>, V = Json> {
       this.emit('timer', fired);
     }
     this.sendRealtime({ type: 'timer.ack', id: fired.id, deadline: fired.deadline, request_id: `timer-${++this.serial}` });
+  }
+  /**
+   * At least once from the engine, at most once per client to the game, with the submissions from the snapshot that came first;
+   * then confirmed, also a repeat. One for an envelope that was cleared or started again since is only confirmed.
+   */
+  #sealedRevealed(id: string, startedAt: number): void {
+    const key = `${id}\u0000${startedAt}`;
+    const envelope = this.room?.sealed && Object.hasOwn(this.room.sealed, id) ? this.room.sealed[id] : undefined;
+    // The snapshot comes first; should this copy still show it sealed, leave it unconfirmed so it comes again.
+    if (envelope?.started_at === startedAt && envelope.status !== 'revealed') return;
+    if (!this.#revealed.has(key) && envelope?.started_at === startedAt) {
+      this.#revealed.add(key);
+      if (this.#revealed.size > 1024) {
+        const oldest = this.#revealed.values().next().value;
+        if (oldest !== undefined) this.#revealed.delete(oldest);
+      }
+      const entries = { ...(envelope.entries ?? {}) };
+      this.emit('sealed', {
+        id, started_at: startedAt, reason: envelope.reason ?? 'host', data: envelope.data ?? null, entries,
+        players: [...envelope.players], missing: envelope.players.filter(player => !Object.hasOwn(entries, player)),
+      });
+    }
+    this.sendRealtime({ type: 'sealed.ack', id, started_at: startedAt, request_id: `sealed-${++this.serial}` });
   }
   private rejectPending(error: Error): void {
     for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.reject(error); }
