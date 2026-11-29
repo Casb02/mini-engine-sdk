@@ -234,7 +234,13 @@ const versionOnly: VersionUpdate = { type: 'version', version: 4 };
 void presence; void versionOnly;
 
 // 0.8: rules as one definition; the SDK runs the host loop.
+// In Node the package root also has testGame (its "node" condition is the test entry); everywhere the test entry has it.
 import { GameRejection, defineGame, runGame, testGame, type GameDefinition, type GameSeatContext, type RunningGame } from '@casb02/mini-engine-sdk';
+import { testGame as testGameFromEntry, type GameTest } from '@casb02/mini-engine-sdk/test';
+// @ts-expect-error the runtime's internals are not part of the API
+import { gameInternals } from '@casb02/mini-engine-sdk';
+// @ts-expect-error nor are its stored shapes
+import type { Stored } from '@casb02/mini-engine-sdk/test';
 interface Tally { open: boolean; votes: Record<string, boolean>; deadline: number }
 const tallyGame = defineGame<Tally, { prompt: string }>({
   setup: ctx => ({ open: true, votes: {}, deadline: ctx.timer('close', 30_000) }),
@@ -273,3 +279,6 @@ defineGame<Tally>({ setup: () => ({ open: true, votes: {}, deadline: 0 }), actio
 defineGame<Tally>({ actions: {} });
 // @ts-expect-error view.public is required, so nothing is public by accident
 defineGame<Tally>({ setup: () => ({ open: true, votes: {}, deadline: 0 }), view: { player: () => undefined } });
+const sameTestGame: typeof testGame = testGameFromEntry;
+const typedTest: GameTest<Tally, { prompt: string }> = testGameFromEntry(tallyGame, { settings: { prompt: 'Ja?' } });
+void sameTestGame; void typedTest; void gameInternals;

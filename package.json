@@ -25,8 +25,16 @@
   "types": "./types/mini-engine.d.ts",
   "exports": {
     ".": {
+      "node": {
+        "types": "./types/mini-engine-test.d.ts",
+        "default": "./dist/mini-engine-test.js"
+      },
       "types": "./types/mini-engine.d.ts",
       "import": "./dist/mini-engine.js"
+    },
+    "./test": {
+      "types": "./types/mini-engine-test.d.ts",
+      "import": "./dist/mini-engine-test.js"
     }
   },
   "bin": {
@@ -47,7 +55,7 @@
     "registry": "https://npm.pkg.github.com"
   },
   "scripts": {
-    "build": "node scripts/build-types.mjs && esbuild src/mini-engine.ts --bundle --format=esm --target=es2022 --outfile=dist/mini-engine.js",
+    "build": "node scripts/build-types.mjs && esbuild src/mini-engine.ts --bundle --format=esm --target=es2022 --outfile=dist/mini-engine.js && esbuild src/test.ts --bundle --format=esm --target=es2022 --external:./mini-engine.js --outfile=dist/mini-engine-test.js",
     "types:check": "node scripts/build-types.mjs --check",
     "test": "node --test tests/*.test.mjs",
     "typecheck": "tsc -p tsconfig.consumer.json --noEmit",

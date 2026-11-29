@@ -163,12 +163,12 @@ if (client) {
 
 ## Tests
 
-The scaffold of `quiz-regels` writes a copy of the SDK to `types/mini-engine.js` (ignored by `me game upload`), so tests import `testGame` from there:
+`testGame` is not in the bundle the engine serves (`/sdk/mini-engine.js`); it is in the SDK's test entry (`@casb02/mini-engine-sdk/test`, since SDK 0.9). The scaffold of `quiz-regels` writes a copy of both to `types/` (`mini-engine.js`, and `mini-engine-test.js`, which imports it; ignored by `me game upload`), so tests import `testGame` from the test entry:
 
 ```js
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { testGame } from '../types/mini-engine.js';
+import { testGame } from '../types/mini-engine-test.js';
 import rules from '../assets/logic.js';
 
 test('closest to 2/3 of the mean wins the round', () => {

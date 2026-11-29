@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { MiniEngine, defineGame, runGame, testGame } from '../dist/mini-engine.js';
+import { MiniEngine, defineGame, runGame } from '../dist/mini-engine.js';
+import { testGame } from '../dist/mini-engine-test.js';
 
 // ---- client.sealed and the `sealed` event ----
 
