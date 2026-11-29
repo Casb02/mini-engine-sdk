@@ -28,7 +28,7 @@ npm install @casb02/mini-engine-sdk
 
 ```sh
 npm install github:Casb02/mini-engine-sdk           # latest main
-npm install github:Casb02/mini-engine-sdk#v0.7.2    # a release tag
+npm install github:Casb02/mini-engine-sdk#v0.8.0    # a release tag
 ```
 
 Requires Node.js 22+. The package ships the ESM client (`dist/`), one bundled declaration file (`types/`), the `create-mini-game` scaffolder (`bin/`) and the AI agent skills (`skills/`).
@@ -191,6 +191,10 @@ Treat `client.room` and everything in it as read-only. After a small frame the S
 
 Outstanding commands reject on disconnect or timeout. Transient closures reconnect with bounded exponential backoff and fresh authentication; the SDK **never automatically replays commands**. After an uncertain result, inspect the latest snapshot. For an intentional retry of the same server-runtime action, reuse its explicit `actionId` (1–64 characters); server deduplication is scoped to actor and round and retains its last 256 ids. Host-runtime action acknowledgements confirm delivery to the host queue, not durable gameplay processing.
 
+Before its first snapshot the engine can refuse a connection with an `error` without `request_id`. Two refusals are transient: `auth_timeout`, when `auth` arrived after the engine's five seconds (a page whose main thread was busy as the socket opened, such as a slow phone still parsing a large script), and `internal_error`. After those the client reconnects with the same backoff and emits no `error`, except once after five in a row (with that code), so a game can tell the player that connecting does not work yet, for example on a link with round trips over five seconds; it keeps trying, and a connection that gets its snapshot starts the count again. Any other refusal (`unauthorized`, `room_not_found`, …) emits `error`, sets status `disconnected` and stops retrying. Up to SDK 0.7 `auth_timeout` stopped the client too.
+
+A client waiting out the backoff tries again at once when the page comes back into view, such as a phone that was locked. Back in view with a connection that still looks open, it sends a `ping`, which every engine acknowledges. Without an answer within three round trips as last measured on that connection (`auth` to the first snapshot, a clock ping or an earlier check), at least 4 s and at most 15 s, it closes that socket and connects again at once: after a phone was unlocked a socket can look open and be dead, and its close event can take a minute. Coming back into view never connects within the cooldown after `rate_limit`, never opens a second socket (`visibilitychange` and `pageshow` together count once), and does nothing after `close()` or a final close; the `pagehide`/`pageshow` pattern with `close()` and `resume()` keeps working.
+
 `MiniEngineError` exposes `.code` and optional HTTP `.status`. Explicitly handle errors from returned promises. An `error` event does not consume a rejected request promise.
 
 ## Rules as one definition: defineGame
@@ -311,7 +315,7 @@ client.on('attention', ({ awake }) => (awake ? board.start() : board.stop()));
 - A page that keeps its own wake lock (for `me dev` or servers before 0.6.1, as the scaffold does) must release it while `client.awake` is false and ask again on the `attention` event, or the phone never locks.
 - Nobody else sees that a screen rests: it is not in `players` or any snapshot. A phone that really locks and loses its connection shows `connected: false`, as before.
 - The host is the referee of a browser game: its connection keeps every frame, also after `attention(false)`. On the creator's phone (`playing`) the page dims, but the screen stays on, so the referee stays connected.
-- A phone whose screen went off does not wake up by itself (that would need Web Push): the player sees the turn when they unlock it and the client has reconnected.
+- A phone whose screen went off does not wake up by itself (that would need Web Push): the player sees the turn when they unlock it. Back in view, the client checks its connection and reconnects at once when it died (see [WebSocket client](#websocket-client)); every new connection hears the rest again, once.
 
 ## Timers and the server clock
 
@@ -519,7 +523,7 @@ const data = { questions: [{ question: 'Wie is dit?', image: media.url }] };
 
 ## Releasing
 
-Bump `version` in `package.json`, merge, then tag: `git tag v0.7.2 && git push origin v0.7.2`. The [publish workflow](.github/workflows/publish.yml) runs the full check and publishes the tag to GitHub Packages with the repository's own `GITHUB_TOKEN`; the tag must match the package version.
+Bump `version` in `package.json`, merge, then tag: `git tag v0.8.0 && git push origin v0.8.0`. The [publish workflow](.github/workflows/publish.yml) runs the full check and publishes the tag to GitHub Packages with the repository's own `GITHUB_TOKEN`; the tag must match the package version.
 
 ## Sessions and distribution
 

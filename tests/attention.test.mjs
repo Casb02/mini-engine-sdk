@@ -221,3 +221,100 @@ test('the room page hears what the game wants and the player can look along on a
   }
 });
 
+
+/** A framed game page that goes out of view and comes back, with the events a browser sends. */
+function framedPage() {
+  const doc = new EventTarget(), win = new EventTarget();
+  doc.visibilityState = 'visible';
+  const posted = [];
+  const saved = Object.getOwnPropertyDescriptors(globalThis);
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: doc });
+  Object.assign(globalThis, {
+    parent: { postMessage: (message, origin) => posted.push({ message, origin }) },
+    location: { origin: 'https://party.test' },
+    addEventListener: win.addEventListener.bind(win),
+    removeEventListener: win.removeEventListener.bind(win),
+  });
+  return {
+    posted,
+    hide() { doc.visibilityState = 'hidden'; doc.dispatchEvent(new Event('visibilitychange')); },
+    show() { doc.visibilityState = 'visible'; doc.dispatchEvent(new Event('visibilitychange')); win.dispatchEvent(new Event('pageshow')); },
+    restore() {
+      for (const name of ['document', 'parent', 'location', 'addEventListener', 'removeEventListener']) {
+        if (saved[name]) Object.defineProperty(globalThis, name, saved[name]); else delete globalThis[name];
+      }
+    },
+  };
+}
+
+test('back in view on a dead socket while resting: one new connection, one auth and one rest, whatever the game does meanwhile', t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
+  const page = framedPage();
+  try {
+    const { client, socket } = attach('player', { requestTimeout: 60_000 });
+    client.attention(false);
+    socket.receive({ type: 'ack', request_id: sent(socket, 'attention')[0].request_id });
+    const count = Socket.sockets.length;
+    // Unlocked: visibilitychange and pageshow ask the connection once whether it lives.
+    page.hide();
+    page.show();
+    assert.equal(sent(socket, 'ping').length, 1);
+    // The game wakes and rests again on the dead socket; the probe gives up after 4 s.
+    client.attention(true);
+    client.attention(false);
+    assert.deepEqual(sent(socket, 'attention').map(frame => frame.awake), [false, true, false]);
+    t.mock.timers.tick(4000);
+    assert.equal(Socket.sockets.length, count + 1, 'one new socket');
+    // Coming into view again while it connects, and the game asking for rest again: nothing new.
+    page.show();
+    client.attention(false);
+    assert.equal(Socket.sockets.length, count + 1);
+    const next = Socket.sockets.at(-1);
+    next.open();
+    assert.equal(sent(next, 'auth').length, 1, 'one auth');
+    assert.deepEqual(sent(next, 'attention'), [], 'nothing before the snapshot');
+    next.receive({ type: 'snapshot', room: room() });
+    next.receive({ type: 'rt.values', values: [] });
+    assert.deepEqual(sent(next, 'attention').map(frame => frame.awake), [false], 'the rest once, on the new connection');
+    // The old socket's late answers count for nothing.
+    socket.receive({ type: 'ack', request_id: sent(socket, 'attention')[1].request_id });
+    // Back in view once more: a ping, no new socket and no second rest.
+    page.hide();
+    page.show();
+    assert.equal(sent(next, 'ping').length, 1);
+    next.receive({ type: 'ack', request_id: sent(next, 'ping')[0].request_id });
+    t.mock.timers.tick(20_000);
+    assert.equal(Socket.sockets.length, count + 1);
+    assert.equal(sent(next, 'attention').length, 1);
+    assert.equal(sent(next, 'auth').length, 1);
+    client.close();
+  } finally {
+    page.restore();
+  }
+});
+
+test('waking while reconnecting sends nothing on the new connection: it starts awake', t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
+  const page = framedPage();
+  try {
+    const { client, socket } = attach('player', { reconnectDelay: 500 });
+    client.attention(false);
+    socket.receive({ type: 'ack', request_id: sent(socket, 'attention')[0].request_id });
+    socket.close();
+    client.attention(true);
+    page.hide();
+    page.show();
+    const next = Socket.sockets.at(-1);
+    assert.notEqual(next, socket);
+    t.mock.timers.tick(60_000);
+    assert.equal(Socket.sockets.at(-1), next, 'back in view replaced the backoff, it did not add to it');
+    next.open();
+    next.receive({ type: 'snapshot', room: room() });
+    assert.deepEqual(sent(next, 'attention'), []);
+    assert.equal(sent(next, 'auth').length, 1);
+    assert.deepEqual(page.posted.map(item => item.message.awake), [false, true]);
+    client.close();
+  } finally {
+    page.restore();
+  }
+});
