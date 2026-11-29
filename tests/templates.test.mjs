@@ -113,3 +113,12 @@ test('quiz: own question lists may carry a picture per question, shown on every 
     for (const page of ['host.html', 'player.html']) assert.match(files[page], /<img id="picture" class="quiz-picture" alt="" hidden>/);
   }
 });
+
+test('every scaffold lets go of its own wake lock while the game lets the screen rest (engine 0.11)', () => {
+  for (const name of Object.keys(TEMPLATES)) {
+    const room = gameFiles(`lock-${name}`, { template: name })['assets/room.js'];
+    assert.match(room, /keepScreenOn\(room\.status === 'running' && client\.awake !== false\)/, name);
+    assert.match(room, /client\.on\('attention', draw\)/, `${name}: asks again when the screen wakes`);
+  }
+  assert.match(gameFiles('lock-beurten', { template: 'beurten' })['assets/app.js'], /if \(me\) client\.attention\(/);
+});

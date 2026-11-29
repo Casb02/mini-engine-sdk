@@ -178,10 +178,11 @@ Game metadata can declare `supports_late_join: false` when its rules cannot admi
 | `timers` | Room timers the server keeps: `set(id,ms,data?)` and `clear(id)` for the host, `get(id)` and `remaining(id)` for everyone (Mini Engine 0.10, see [Timers and the server clock](#timers-and-the-server-clock)). |
 | `clock` | The server's clock on this device: `now()`, `remaining(deadline)`, `offset`, `rtt`, `synced` (Mini Engine 0.10). |
 | `sealed` | Sealed envelopes the server keeps shut until everyone handed in: `start(id,options?)`, `reveal(id)` and `clear(id)` for the host, `submit(id,value)` for the seats it names, `get(id)`, `mine(id)` and `remaining(id)` for everyone (Mini Engine 0.11, see [Sealed envelopes](#sealed-envelopes)). |
+| `attention(awake=true)` / `awake` | Let this screen rest while it waits, or wake it; `awake` says whether it is awake now (Mini Engine 0.11, see [Resting screens](#resting-screens)). |
 | `request(type,payload={})` | Raw correlated request, resolves with ack. |
 | `close()` | Stop automatic retries, reject outstanding requests/waiters and forget realtime values. |
 
-Events: `snapshot` receives the projected room itself, `action` the attributed host-runtime action envelope, `status` one of `connecting/connected/reconnecting/disconnected`, `error` an Error with server code, `closed` the terminal reason, `throttled` `{dropped}` when the engine dropped realtime messages of this connection, `achievement` `{player_id,achievement}` when someone in the room earns an achievement, `timer` `{id,deadline,data}` on the host when one of the room's timers ran out (Mini Engine 0.10), and `sealed` `{id,started_at,reason,data,entries,players,missing}` on the host when an envelope opened (Mini Engine 0.11). `client.room` holds the latest snapshot and `client.connected` becomes true only after authentication produces a snapshot. Snapshot generic parameters are `MiniEngine<PublicState,Settings,PrivateState>`.
+Events: `snapshot` receives the projected room itself, `action` the attributed host-runtime action envelope, `status` one of `connecting/connected/reconnecting/disconnected`, `error` an Error with server code, `closed` the terminal reason, `throttled` `{dropped}` when the engine dropped realtime messages of this connection, `achievement` `{player_id,achievement}` when someone in the room earns an achievement, `timer` `{id,deadline,data}` on the host when one of the room's timers ran out (Mini Engine 0.10), `sealed` `{id,started_at,reason,data,entries,players,missing}` on the host when an envelope opened, and `attention` `{awake,by}` when this screen woke up or went to rest (Mini Engine 0.11). `client.room` holds the latest snapshot and `client.connected` becomes true only after authentication produces a snapshot. Snapshot generic parameters are `MiniEngine<PublicState,Settings,PrivateState>`.
 
 Server-runtime mutations send a fresh projected snapshot before their success ack. An ack carries correlation, not state. Presence, readiness, timers and envelopes can change without a version increment. Subscribe to snapshots instead of assuming every snapshot has a new version. Role projections determine which private fields are present.
 
@@ -285,9 +286,37 @@ Limits:
 
 Loss and ordering:
 
-- Realtime may lose messages under load: a slow receiver skips realtime frames and keeps its state up to date. There is no ordering relative to snapshots and acks. When order matters, as with buzzers, sort by `ts` instead of arrival.
+- Realtime may lose messages under load: a slow receiver skips realtime frames and keeps its state up to date. Since Mini Engine 0.11 it then gets the current values again (`onValue` hears every key); lost events stay lost. There is no ordering relative to snapshots and acks. When order matters, as with buzzers, sort by `ts` instead of arrival.
 - Never let a realtime message be the only record of something that counts. Decide on the host (or the server), then publish the outcome in the room state.
 - Values survive reconnects: after the first snapshot of a new connection the engine sends the current values, and `onValue` handlers fire for what changed in the meantime. Values set while disconnected are not sent later. A player's values disappear when they leave or are removed; all values disappear when the room closes or expires or the engine restarts. `close()` forgets the local copy.
+
+## Resting screens
+
+Needs Mini Engine 0.11; an older engine and room page ignore it. In a turn game most phones wait most of the time. `client.attention(false)` lets this screen rest until the game needs it again, and `client.attention()` wakes it.
+
+```js
+// A turn game: every phone that waits for someone else rests; its own turn wakes it.
+client.on('snapshot', room => {
+  const me = room.you.player_id;
+  // Only a seat rests. A screen without one (the TV in a `tv` room, the display) stays awake.
+  if (me) client.attention(room.status !== 'running' || room.public_state.turn === me);
+});
+// Stop your own animations and render loops while the screen rests, and let go of your own wake lock.
+client.on('attention', ({ awake }) => (awake ? board.start() : board.stop()));
+```
+
+| Who | While the screen rests |
+| --- | --- |
+| Room page | Dims the game with a quiet screen ("Even rust.") and lets a player's phone lock: it releases the screen wake lock and stops its silent video. A tap looks along: the game shows again and realtime comes back (`attention` event with `by: 'player'`), but the screen is not held on; the look ends when the page goes out of view. When the game wakes the screen, the page lights up, holds the screen on again and, when it is in view, vibrates briefly where the browser allows it. A host page and the display keep the screen on and only dim. |
+| Server | Sends this connection no realtime meant for the whole room: no `rt.value`, no `rt.reset`, no `rt.event` to `'all'` or `'players'`. Snapshots, `presence` and `version` frames, `timer.fired`, achievements, events addressed to this seat (`to: [id]`, `'host'`, `'display'`) and its own `echo: true` events keep coming, so the game sees its turn. On waking it sends the current `rt.values` before its ack; value frames those already hold are skipped, events addressed to this seat that were still underway still arrive. A rest asked within 250 ms of waking up begins when that time is up, so `rt.values` comes at most four times a second. |
+| SDK | Tells every new connection again (a phone that locked and reconnects). On waking it first sends your waiting `realtime.set()` values, so `realtime.value()` is current at once and `onValue` hears every key again with its current value. While resting, `realtime.value()` keeps what it had. The `attention` event says `awake: false` only once the engine confirmed the rest: against an older engine nothing dims and the event never comes. |
+
+- `attention(awake = true)` acts only on a change, so a game can call it on every snapshot. While the player looks along, `attention(false)` again does nothing; the next change of what the game wants does.
+- `client.awake` is `true` unless the game let the screen rest, the engine confirmed it and the player is not looking along. `client.close()` wakes the screen, so a closed client leaves no dimmed page behind.
+- A page that keeps its own wake lock (for `me dev` or servers before 0.6.1, as the scaffold does) must release it while `client.awake` is false and ask again on the `attention` event, or the phone never locks.
+- Nobody else sees that a screen rests: it is not in `players` or any snapshot. A phone that really locks and loses its connection shows `connected: false`, as before.
+- The host is the referee of a browser game: its connection keeps every frame, also after `attention(false)`. On the creator's phone (`playing`) the page dims, but the screen stays on, so the referee stays connected.
+- A phone whose screen went off does not wake up by itself (that would need Web Push): the player sees the turn when they unlock it. Back in view, the client checks its connection and reconnects at once when it died (see [WebSocket client](#websocket-client)); every new connection hears the rest again, once.
 
 ## Timers and the server clock
 
