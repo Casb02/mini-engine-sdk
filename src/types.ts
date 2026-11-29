@@ -238,6 +238,12 @@ export interface RealtimeFrom { role: Role; player_id: string | null }
 export type RealtimeTarget = 'all' | 'host' | 'players' | 'display' | string[];
 export interface RealtimeEmitOptions { to?: RealtimeTarget; echo?: boolean }
 export interface RealtimeThrottled { dropped: number }
+/**
+ * The `attention` event: this screen woke up or went to rest (engine 0.11+). `by: 'game'` when the game called
+ * `client.attention()`, `by: 'player'` when the player tapped the resting screen to look along, or that look
+ * ended because the page went out of view. Stop your own animations while `awake` is false.
+ */
+export interface AttentionChange { awake: boolean; by: 'game' | 'player' }
 /** `ts` is the server receive time in ms since the Unix epoch. */
 export type RealtimeEventHandler = (data: Json, from: RealtimeFrom, ts: number, channel: string) => void;
 /** `value` is `null` when the key was deleted. */

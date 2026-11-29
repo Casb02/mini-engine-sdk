@@ -1,5 +1,5 @@
 import { endpoint, MiniEngineError, normalizeCode } from './api.js';
-import type { AchievementEarned, Ack, ActionEnvelope, Clock, ConnectionStatus, Json, Lifecycle, MutableRoomConfig, Realtime, RealtimeEmitOptions, RealtimeEventHandler, RealtimeFrom, RealtimeThrottled, RealtimeValueHandler, RoomTimer, Snapshot, StateUpdate, TimerFired, Timers } from './types.js';
+import type { AchievementEarned, Ack, AttentionChange, ActionEnvelope, Clock, ConnectionStatus, Json, Lifecycle, MutableRoomConfig, Realtime, RealtimeEmitOptions, RealtimeEventHandler, RealtimeFrom, RealtimeThrottled, RealtimeValueHandler, RoomTimer, Snapshot, StateUpdate, TimerFired, Timers } from './types.js';
 
 export interface SocketLike {
   readonly readyState: number;
@@ -19,7 +19,7 @@ export interface MiniEngineOptions {
 interface Pending { resolve: (ack: Ack) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }
 interface Events<P, S, V> {
   snapshot: Snapshot<P, S, V>; action: ActionEnvelope; status: ConnectionStatus; error: Error; closed: string; throttled: RealtimeThrottled;
-  achievement: AchievementEarned; timer: TimerFired;
+  achievement: AchievementEarned; timer: TimerFired; attention: AttentionChange;
 }
 export interface WaitOptions { timeout?: number; signal?: AbortSignal }
 const transientReasons = new Set(['host_lagged', 'heartbeat_timeout', 'rate_limit', 'server_shutdown']);
@@ -101,6 +101,16 @@ class RealtimeChannel implements Realtime {
       this.kept.clear();
     }
   }
+  /** The server sends all values again (this screen wakes up): send what waits first, and keep what this client sets before they come. */
+  resync(): void {
+    if (this.timer !== undefined) this.flush();
+    this.synced = false;
+  }
+  /** The answer to the wake-up came: the values came before it, or none come (a host never rests, an older engine). */
+  resynced(): void {
+    this.early.clear();
+    this.synced = true;
+  }
   private unsent(): void {
     clearTimeout(this.timer);
     this.timer = undefined;
@@ -149,7 +159,9 @@ class RealtimeChannel implements Realtime {
       const self = this.link.self();
       if (self) {
         const sender = senderOf(self);
-        for (const key of this.early) {
+        // Keys set before these values could know them, and keys still waiting to be sent: the engine also sends
+        // rt.values to a connection that fell behind, in the middle of a connection.
+        for (const key of new Set([...this.early, ...this.pending.keys()])) {
           const entry = previous.get(sender)?.get(key);
           if (entry) {
             if (!this.values.has(sender)) this.values.set(sender, new Map());
@@ -370,6 +382,11 @@ function withPresence<P, S, V>(room: Snapshot<P, S, V>, frame: Record<string, un
     }),
   };
 }
+/** The page around this one when the game runs in a frame, such as the room page; `null` at the top. */
+function framer(): Window | null {
+  const parent = (globalThis as { parent?: Window }).parent;
+  return parent && (parent as unknown) !== globalThis ? parent : null;
+}
 function listen<F>(map: Map<string, Set<F>>, name: string, fn: F): () => void {
   if (!map.has(name)) map.set(name, new Set());
   map.get(name)!.add(fn);
@@ -397,6 +414,32 @@ export class MiniEngine<P = Json, S = Record<string, Json>, V = Json> {
   readonly #sync: ServerClock;
   /** `timer.fired` this client already passed on, as `id`␀`deadline`: the engine repeats one until it is confirmed. */
   readonly #fired = new Set<string>();
+  /** What the game asked with `attention()`: false while it lets this screen rest. */
+  #wanted = true;
+  /** The player tapped the resting screen to look along; it ends when the game wakes the screen or the page goes out of view. */
+  #looking = false;
+  /** What this connection's server knows: every new connection starts awake. */
+  #told = true;
+  /** The request id of the wake-up still to be answered; its `rt.values`, if any, come before the answer. */
+  #waking: string | null = null;
+  /** Whether the engine lets a screen rest: true once it acked an `attention`, false when an engine before 0.11 refused one. */
+  #rests: boolean | null = null;
+  /** Who changed what the screen wants last, and what the `attention` event last said. */
+  #by: 'game' | 'player' = 'game';
+  #said = true;
+  /** The room page around the game (engine 0.11+): the player tapped the resting screen, or that look ended. */
+  readonly #onShell = (event: MessageEvent): void => {
+    const data = event.data as { type?: unknown; awake?: unknown; by?: unknown } | null;
+    if (!event.source || event.source !== framer() || event.origin !== globalThis.location?.origin) return;
+    if (data?.type !== 'mini-engine:attention' || data.by !== 'player' || typeof data.awake !== 'boolean') return;
+    if (this.#wanted || data.awake === this.#looking) return;
+    this.#looking = data.awake;
+    this.#by = 'player';
+    // A room page that dims proves an engine that rests.
+    this.#rests ??= true;
+    this.#tell();
+    this.#announce();
+  };
   private readonly options: MiniEngineOptions;
   private readonly listeners = new Map<string, Set<(value: never) => void>>();
   private readonly waiters = new Set<(error: Error) => void>();
@@ -462,14 +505,64 @@ export class MiniEngine<P = Json, S = Record<string, Json>, V = Json> {
     this.open();
     return this;
   }
+  /**
+   * Whether this screen is awake (engine 0.11+): the game wants attention, the player tapped the resting screen to look
+   * along, or the engine cannot let it rest. `false` only once the engine confirmed the rest.
+   */
+  get awake(): boolean { return this.#wanted || this.#looking || this.#rests !== true; }
+  /**
+   * Let this screen rest (`false`) while there is nothing to do here, such as during someone else's turn, and ask for attention
+   * again (`true`, the default) when there is (engine 0.11+). Resting, the room page dims the game and lets a player's phone
+   * lock, and the server stops sending realtime events and values meant for the whole room. Snapshots, presence and events
+   * addressed to this seat keep coming, so the game sees when it is its turn. Waking, the page lights up and vibrates briefly
+   * when it is in view, and the realtime values are current again before anything else arrives. The same value twice does
+   * nothing, so a game can call it on every snapshot. The host stays connected as the referee: its frames never stop.
+   * The `attention` event says `awake: false` only once the engine confirmed it; an older engine never does, and nothing rests.
+   */
+  attention(awake = true): void {
+    const wanted = Boolean(awake);
+    if (wanted === this.#wanted) return;
+    this.#wanted = wanted;
+    this.#looking = false;
+    this.#by = 'game';
+    this.#shell(wanted);
+    this.#tell();
+    this.#announce();
+  }
+  /** Fire the `attention` event when `awake` changed since it last did. */
+  #announce(): void {
+    const awake = this.awake;
+    if (awake === this.#said) return;
+    this.#said = awake;
+    this.emit('attention', { awake, by: this.#by });
+  }
+  /** Tell the room page around the game what the game wants. Same origin only; without a room page nothing happens. */
+  #shell(awake: boolean): void {
+    const parent = framer();
+    if (!parent) return;
+    try { parent.postMessage({ type: 'mini-engine:attention', awake }, globalThis.location.origin); } catch { /* an opaque origin has no room page */ }
+  }
+  /** Tell the server whether this connection rests. Its ack, or the error of an older engine, stays inside the SDK. */
+  #tell(): void {
+    const awake = this.#wanted || this.#looking;
+    if (awake === this.#told || this.#rests === false || !this.connected || this.socket?.readyState !== 1) return;
+    const id = `attention-${++this.serial}`;
+    if (awake) this.live.resync();
+    if (!this.sendRealtime({ type: 'attention', awake, request_id: id })) return;
+    this.#told = awake;
+    this.#waking = awake ? id : null;
+  }
+  /** The room page's messages around a framed game (engine 0.11+), and the page coming back into view. */
   #listen(on: boolean): void {
     if (on === this.#listening) return;
     this.#listening = on;
     if (on) {
+      if (framer()) globalThis.addEventListener?.('message', this.#onShell);
       globalThis.document?.addEventListener?.('visibilitychange', this.#onVisible);
       globalThis.addEventListener?.('pageshow', this.#onVisible);
     } else {
       this.#unprobe();
+      globalThis.removeEventListener?.('message', this.#onShell);
       globalThis.document?.removeEventListener?.('visibilitychange', this.#onVisible);
       globalThis.removeEventListener?.('pageshow', this.#onVisible);
     }
@@ -521,6 +614,7 @@ export class MiniEngine<P = Json, S = Record<string, Json>, V = Json> {
       return;
     }
     this.socket = socket;
+    this.#told = true;
     socket.onopen = () => {
       if (this.socket !== socket || this.stopped) return;
       this.#authSent = monotonic();
@@ -533,8 +627,18 @@ export class MiniEngine<P = Json, S = Record<string, Json>, V = Json> {
       try { message = JSON.parse(event.data) as Record<string, unknown>; } catch { return; }
       if (!message || typeof message !== 'object') return;
       if (this.#sync.receive(message) || this.#probed(message)) return;
-      // The answer to our own timer.ack: nothing for the game.
-      if ((message.type === 'ack' || message.type === 'error') && typeof message.request_id === 'string' && message.request_id.startsWith('timer-')) return;
+      // The answer to our own timer.ack or attention: nothing for the game. An engine before 0.11 answers attention with an error.
+      if ((message.type === 'ack' || message.type === 'error') && typeof message.request_id === 'string' && /^(timer|attention)-/.test(message.request_id)) {
+        if (message.request_id === this.#waking) {
+          this.#waking = null;
+          this.live.resynced();
+        }
+        if (message.request_id.startsWith('attention-') && this.#rests === null) {
+          this.#rests = message.type === 'ack';
+          this.#announce();
+        }
+        return;
+      }
       if (message.type === 'snapshot' && message.room && typeof message.room === 'object') {
         this.room = message.room as Snapshot<P, S, V>;
         const wasConnected = this.connected;
@@ -548,6 +652,8 @@ export class MiniEngine<P = Json, S = Record<string, Json>, V = Json> {
         if (this.room.timers && Object.keys(this.room.timers).length) this.#sync.want();
         if (!wasConnected) this.emit('status', 'connected');
         this.emit('snapshot', this.room);
+        // A screen that rests tells every new connection again.
+        if (!wasConnected) this.#tell();
       } else if (message.type === 'presence' || message.type === 'version') {
         // Part of a snapshot: the rest of the projection is what `room` already holds.
         if (!this.connected || !this.room) return;
@@ -606,6 +712,7 @@ export class MiniEngine<P = Json, S = Record<string, Json>, V = Json> {
     this.connected = false;
     this.#unprobe();
     this.live.drop();
+    this.#waking = null;
     this.#sync.stop();
     this.rejectPending(new MiniEngineError('Verbinding verbroken. Probeer opnieuw zodra je verbonden bent.', 'disconnected'));
     if (this.stopped) return;
@@ -684,6 +791,14 @@ export class MiniEngine<P = Json, S = Record<string, Json>, V = Json> {
     this.live.clear();
     this.#sync.release();
     this.#listen(false);
+    // A closed client leaves no dimmed page behind.
+    if (!this.#wanted) {
+      this.#wanted = true;
+      this.#looking = false;
+      this.#by = 'game';
+      this.#shell(true);
+      this.#announce();
+    }
     for (const fail of [...this.waiters]) fail(error);
     const socket = this.socket;
     this.socket = undefined;
