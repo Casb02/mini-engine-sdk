@@ -5,10 +5,17 @@ import type { Env, GameActionData, PendingSeal } from './game.js';
 import type { Json } from './types.js';
 
 export const MAX_STATE_BYTES = 65536;
-/** As the engine: a submission or envelope data nests at most this many arrays and objects deep. */
-export const MAX_SEAL_DEPTH = 64;
-/** The engine allows `host_state` 64 levels, and `host_state` holds the state one level down: the state itself gets 63. */
-export const MAX_STATE_DEPTH = 63;
+/**
+ * As the engine (`MAX_JSON_DEPTH`): every layer of the state, timer data, envelope data and a submission nests at most this many
+ * arrays and objects deep. What the runtime keeps in `host_state` gets less, by the levels around it there:
+ */
+export const MAX_JSON_DEPTH = 64;
+/** `host_state.state` */
+export const MAX_STATE_DEPTH = MAX_JSON_DEPTH - 1;
+/** `host_state.timers[id].data` */
+export const MAX_TIMER_DEPTH = MAX_JSON_DEPTH - 3;
+/** `host_state.sealed[id].start.data`, while the game waits for the envelope. */
+export const MAX_SEAL_DATA_DEPTH = MAX_JSON_DEPTH - 4;
 /** At most this many bytes per submission, and the default share of each seat. */
 export const MAX_SUBMISSION_BYTES = 8192;
 /** Envelope keys the runtime gives; it clears such an envelope itself once `on.sealed` ran. */

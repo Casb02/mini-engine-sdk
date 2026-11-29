@@ -1,6 +1,6 @@
 import { ApiClient, MiniEngineError } from './api.js';
 import type { MiniEngine } from './client.js';
-import { MAX_SEAL_DEPTH, MAX_STATE_BYTES, MAX_STATE_DEPTH, MAX_SUBMISSION_BYTES, SEAL_KEY, byteLength, bytes, dataOf, draw, freeze, isObject, json, namedSeats, same, seedOf } from './internal.js';
+import { MAX_JSON_DEPTH, MAX_SEAL_DATA_DEPTH, MAX_STATE_BYTES, MAX_STATE_DEPTH, MAX_SUBMISSION_BYTES, MAX_TIMER_DEPTH, SEAL_KEY, byteLength, bytes, dataOf, draw, freeze, isObject, json, namedSeats, same, seedOf } from './internal.js';
 import { openedEnvelope } from './envelope.js';
 import type { Json, Lifecycle, Player, RoomSealed, RoomSet, SealedOptions, SealedReason, StateUpdate } from './types.js';
 
@@ -192,7 +192,7 @@ const emptyEnvelope = (id: string, pending: PendingSeal, players: string[], reas
 const sealedOf = (work: Work): Pick<Stored, 'sealed'> => (Object.keys(work.sealed).length ? { sealed: work.sealed } : {});
 /** An envelope as `on.sealed` gets it, from the host's view of the room. */
 function envelopeOf(id: string, live: RoomSealed): GameSealed {
-  return freeze(openedEnvelope(id, json(live.data ?? null, `sealed ${id} data`), live.reason ?? 'host', json(live.entries ?? {}, `sealed ${id}`) as Record<string, Json>, live.players.map(String)));
+  return freeze(openedEnvelope(id, json(live.data ?? null, `sealed ${id} data`), live.reason ?? 'host', json(live.entries ?? {}, `sealed ${id}`, 0, MAX_JSON_DEPTH + 1) as Record<string, Json>, live.players.map(String)));
 }
 
 function context(env: Env, work: Work, action: string, actor: string | null): GameSeatContext<Json, unknown> {
@@ -215,7 +215,7 @@ function context(env: Env, work: Work, action: string, actor: string | null): Ga
       if (typeof id !== 'string' || !NAME.test(id)) throw new TypeError(`ctx.timer: id "${id}" must be 1–64 of A–Z a–z 0–9 _ . -`);
       if (typeof ms !== 'number' || !Number.isFinite(ms)) throw new TypeError(`ctx.timer: ${id} needs a number of ms.`);
       const at = env.now + Math.max(0, Math.round(ms));
-      work.timers[id] = { at, data: json(data, `timer ${id}`) };
+      work.timers[id] = { at, data: json(data, `timer ${id}`, 0, MAX_TIMER_DEPTH) };
       return at;
     },
     clearTimer(id: string): void { delete work.timers[id]; },
@@ -234,7 +234,7 @@ function context(env: Env, work: Work, action: string, actor: string | null): Ga
       if (reveal !== 'host' && reveal !== 'all') fail(`${id}.reveal is 'host' or 'all'.`);
       if (typeof once !== 'boolean') fail(`${id}.once must be true or false.`);
       let value: Json;
-      try { value = json(data, `${id}.data`, 0, MAX_SEAL_DEPTH); } catch (error) { return fail(toError(error).message); }
+      try { value = json(data, `${id}.data`, 0, MAX_SEAL_DATA_DEPTH); } catch (error) { return fail(toError(error).message); }
       if (byteLength(value) > MAX_SEAL_DATA_BYTES) fail(`${id}.data is more than ${MAX_SEAL_DATA_BYTES} bytes; every role sees it, so keep it small.`);
       const start: PendingSeal['start'] = { data: value, reveal, once };
       if (maxBytes !== undefined) start.max_bytes = maxBytes;
@@ -352,7 +352,7 @@ function project(def: AnyDefinition, stored: Stored, env: Env, previous?: { publ
   const ctx = { players: env.players, hostPlayerId: env.hostPlayerId, settings: env.settings, gameData: env.gameData, set: env.set, now: env.now };
   let public_state: Json;
   try {
-    public_state = json(view.public(state, ctx as never), 'public view');
+    public_state = json(view.public(state, ctx as never), 'public view', 0, MAX_JSON_DEPTH);
   } catch (error) {
     faults.push(toError(error));
     public_state = json(previous?.public_state ?? {}, 'public_state');
@@ -361,7 +361,7 @@ function project(def: AnyDefinition, stored: Stored, env: Env, previous?: { publ
   for (const player of env.players) {
     try {
       const own = view.player?.(state, player.id as never, ctx as never);
-      if (own !== undefined) player_states[player.id] = json(own, `view of ${player.id}`);
+      if (own !== undefined) player_states[player.id] = json(own, `view of ${player.id}`, 0, MAX_JSON_DEPTH);
     } catch (error) {
       faults.push(toError(error));
       const kept = previous?.player_states?.[player.id];
@@ -600,10 +600,11 @@ export function runGame<State, Settings = Record<string, Json>, Data = null, Pri
       let outcome: Outcome;
       let env: Env;
       try {
+        // In `sealed`, a submission the engine took (at most MAX_JSON_DEPTH) sits three levels down: id, entries, seat.
         env = {
           players: freeze(room.players.map(player => ({ ...player }))), hostPlayerId: room.host_player_id ?? null,
           settings: freeze(json(room.settings, 'settings')), gameData: data, set: room.set ? freeze({ ...room.set }) : null, now: now(),
-          sealed: room.sealed ? freeze(json(room.sealed, 'sealed')) as unknown as Record<string, RoomSealed> : null,
+          sealed: room.sealed ? freeze(json(room.sealed, 'sealed', 0, MAX_JSON_DEPTH + 3)) as unknown as Record<string, RoomSealed> : null,
         };
         outcome = play(def, stored, env, setup ? { kind: 'setup', seed: seedOf(randomWords()) } : input);
       } catch (error) {

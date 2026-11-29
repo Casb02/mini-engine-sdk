@@ -17,6 +17,8 @@ class Socket {
 }
 const tick = (ms = 0) => new Promise(resolve => setTimeout(resolve, ms));
 const nested = depth => Array.from({ length: depth }).reduce(inner => [inner], 1);
+/** As the engine's json_depth: arrays and objects in one another, a scalar is 0. The engine refuses a layer deeper than 64. */
+const depthOf = value => (value !== null && typeof value === 'object' ? 1 + Math.max(0, ...Object.values(value).map(depthOf)) : 0);
 const envelope = (fields = {}) => ({ status: 'sealed', players: ['dani', 'sam'], submitted: [], deadline: null, reveal: 'host', once: false, data: null, key: null, started_at: 1000, revealed_at: null, reason: null, ...fields });
 const base = (fields = {}) => ({ code: 'ABCDEF', version: 3, status: 'running', public_state: {}, players: [], settings: {}, host_connected: true, you: { role: 'host', player_id: null }, ...fields });
 function attach(room = base()) {
@@ -237,9 +239,41 @@ test('testGame refuses what the engine refuses, and ctx.seal checks its options 
     [['x', { players: ['p1', 'p1'] }], /names a seat twice/],
     [['x', { data: 'x'.repeat(300) }], /more than 256 bytes/],
     [['x', { players: ['zoe'] }], /names zoe, who has no seat in ctx.players/],
-    [['x', { data: nested(65) }], /nests more than 64 levels/],
+    // The game waits for it in host_state, four levels down: host_state.sealed.x.start.data.
+    [['x', { data: nested(61) }], /x\.data\S* nests more than 60 levels/],
     [['x', { max_bytes: 0 }], /max_bytes must be a whole number/],
   ]) assert.throws(seal(options), message, String(message));
+});
+
+test('the deepest submission the engine takes opens without a fault, in testGame and in runGame', async () => {
+  // ctx.seal data waits in host_state four levels down, so 60 levels is the deepest the engine takes there.
+  const keep = defineGame({
+    setup: ctx => { ctx.seal('diep', { reveal: 'all', data: nested(60) }); return { depth: null }; },
+    on: { sealed: (state, envelope) => { state.depth = depthOf(envelope.entries.dani); } },
+    view: { public: state => state },
+  });
+  const game = testGame(keep, { players: ['dani'] });
+  game.start();
+  assert.equal(depthOf(game.update().host_state), 64, 'the deepest envelope data: host_state as deep as the engine takes it');
+  assert.throws(() => game.submit('dani', 'diep', nested(65)), error => error.code === 'invalid_request', 'one level more is refused when it is handed in, as by the engine');
+  game.submit('dani', 'diep', nested(64));
+  assert.equal(game.state.depth, 64, 'on.sealed got the deepest submission the engine takes');
+
+  const room = engine({ players: players('dani') });
+  const client = room.client();
+  const errors = [];
+  const running = runGame(client, keep, { onError: error => errors.push(error) });
+  client.connect();
+  await tick(5);
+  assert.equal(depthOf(room.state.room.host_state), 64);
+  room.open('diep', { dani: nested(64) });
+  await tick(10);
+  assert.deepEqual(errors, []);
+  assert.equal(running.state.depth, 64, 'the host runtime opened it and goes on');
+  assert.ok(room.log.includes('clear diep'));
+  assert.ok(!room.log.includes('set_state too deep'), 'the engine refused nothing');
+  running.stop();
+  client.close();
 });
 
 test('a game without envelopes publishes exactly what it did before', () => {
@@ -272,6 +306,7 @@ function engine(room, { refuseStart = null, ignoreStart = false } = {}) {
     }
     if (frame.type === 'set_state') {
       if (frame.expected_version !== state.room.version) return socket.receive({ type: 'error', request_id: frame.request_id, error: { code: 'version_conflict', message: 'x' } });
+      if ([frame.public_state, frame.host_state ?? null, ...Object.values(frame.player_states ?? {})].some(layer => depthOf(layer) > 64)) { log.push('set_state too deep'); return socket.receive({ type: 'error', request_id: frame.request_id, error: { code: 'invalid_request', message: 'too deep' } }); }
       Object.assign(state.room, { public_state: frame.public_state, host_state: frame.host_state ?? null, player_states: frame.player_states ?? {}, version: state.room.version + 1 });
       snapshot();
       return ack();
