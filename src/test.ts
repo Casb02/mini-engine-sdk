@@ -1,10 +1,12 @@
 // The SDK for tests and Node: everything of the browser bundle (`./mini-engine.js`, which it imports, so both share one copy of the
 // runtime and of `GameRejection`), plus `testGame`. Game pages never load it: the engine serves only `/sdk/mini-engine.js`.
-import { GameRejection, MiniEngineError, defineGame, gameInternals } from './mini-engine.js';
+import { GameRejection, MiniEngineError, __internals, defineGame } from './mini-engine.js';
 import type { AnyDefinition, Env, GameActionData, GameDefinition, Json, Lifecycle, PendingSeal, Player, RoomSealed, RoomSet, SealedReason, Step, Stored } from './mini-engine.js';
+// Stateless helpers and limits: this entry carries its own copy, the bundle does not export them.
+import { MAX_JSON_DEPTH, MAX_STATE_BYTES, MAX_SUBMISSION_BYTES, SEAL_KEY, byteLength, bytes, dataOf, freeze, json, namedSeats, same, seedOf } from './internal.js';
 export * from './mini-engine.js';
 
-const { json, same, freeze, play, project, bytes, byteLength, dataOf, seedOf, namedSeats, MAX_STATE_BYTES, MAX_SUBMISSION_BYTES, MAX_SEAL_DEPTH, SEAL_KEY } = gameInternals;
+const { play, project } = __internals;
 
 export interface GameTestOptions<Settings = Record<string, Json>> {
   /** Seats by id, or as players; default `['p1', 'p2']`. Every seat counts as connected and ready. */
@@ -135,7 +137,8 @@ export function testGame<State, Settings = Record<string, Json>, Data = null>(de
     };
     if (seat !== null && envelope.entries.has(seat)) view.mine = envelope.entries.get(seat)!;
     if (envelope.revealed_at !== null && (host || envelope.reveal === 'all')) view.entries = Object.fromEntries(envelope.entries);
-    return [id, freeze(json(view, `sealed ${id}`)) as unknown as RoomSealed];
+    // A submission (at most MAX_JSON_DEPTH) sits two levels down: entries, seat.
+    return [id, freeze(json(view, `sealed ${id}`, 0, MAX_JSON_DEPTH + 2)) as unknown as RoomSealed];
   }));
   /** Start a pending envelope as the engine would, for these seats; returns the engine's code when it would refuse. */
   const startSeal = (id: string, pending: PendingSeal, named: string[]): string | null => {
@@ -300,7 +303,7 @@ export function testGame<State, Settings = Record<string, Json>, Data = null>(de
       envelope.submits.set(playerId, tries + 1);
       if (value === null || value === undefined) refuse('invalid_request', 'Een inzending kan niet null zijn.');
       let entry: Json;
-      try { entry = json(value, 'submission', 0, MAX_SEAL_DEPTH); } catch (error) {
+      try { entry = json(value, 'submission', 0, MAX_JSON_DEPTH); } catch (error) {
         if (error instanceof RangeError) refuse('invalid_request', 'Een inzending mag hoogstens 64 niveaus diep zijn.');
         throw error;
       }
