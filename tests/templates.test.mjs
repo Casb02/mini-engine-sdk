@@ -17,6 +17,19 @@ const run = (args, cwd) => new Promise(resolve => {
   child.stderr.on('data', chunk => (out += chunk));
   child.on('close', code => resolve({ code, out }));
 });
+// The ten kinds of `contents` (Mini Engine 0.13.2), as the engine and the CLI check them.
+const CONTENT_KINDS = ['phones', 'controllers', 'cards', 'dice', 'board', 'pawns', 'tiles', 'money', 'drawing_sheet', 'timer'];
+function assertContents(contents, slug) {
+  assert.ok(Array.isArray(contents) && contents.length >= 1 && contents.length <= 6, `${slug} says what is in the box, 1–6 items`);
+  const kinds = contents.map(item => (typeof item === 'string' ? item : item.kind));
+  for (const kind of kinds) assert.ok(CONTENT_KINDS.includes(kind), `${slug}: ${kind} is one of the ten kinds`);
+  assert.equal(new Set(kinds).size, kinds.length, `${slug}: each kind once`);
+  for (const item of contents.filter(item => typeof item !== 'string')) {
+    assert.deepEqual(Object.keys(item).filter(key => !['kind', 'count', 'label'].includes(key)), [], `${slug}: only kind, count and label`);
+    if ('count' in item) assert.ok(Number.isInteger(item.count) && item.count >= 1 && item.count <= 999, `${slug}: count 1–999`);
+    if ('label' in item) assert.ok([...item.label].length >= 1 && [...item.label].length <= 24 && !/\p{Cc}/u.test(item.label), `${slug}: label 1–24 characters`);
+  }
+}
 const idsIn = html => new Set([...html.matchAll(/ id="([^"]+)"/g)].map(match => match[1]));
 const idsUsed = source => new Set([...source.matchAll(/(?:\$|button)\('([^']+)'\)/g)].map(match => match[1]));
 
@@ -43,6 +56,7 @@ for (const name of Object.keys(TEMPLATES)) {
         assert.deepEqual(manifest.host_modes, ['playing', 'tv']);
         assert.equal(manifest.default_host_mode, 'playing');
         assert.equal(manifest.icon, 'assets/icon.svg');
+        assertContents(manifest.contents, slug);
         const icon = String(files['assets/icon.svg']);
         assert.match(icon, /^<svg[^>]+viewBox="0 0 48 48"/);
         assert.doesNotMatch(icon, /<script|<foreignobject|javascript:|\son[a-z]+\s*=|<text/i);

@@ -28,7 +28,7 @@ npm install @casb02/mini-engine-sdk
 
 ```sh
 npm install github:Casb02/mini-engine-sdk           # latest main
-npm install github:Casb02/mini-engine-sdk#v0.9.0    # a release tag
+npm install github:Casb02/mini-engine-sdk#v0.9.1    # a release tag
 ```
 
 Requires Node.js 22+. The package ships the ESM client (`dist/`), one bundled declaration file (`types/`), the `create-mini-game` scaffolder (`bin/`) and the AI agent skills (`skills/`).
@@ -157,6 +157,8 @@ Accounts are optional. Omitting `accountToken` creates/joins as a guest. Create/
 The original same-origin `http(path,{token,...fetchOptions})`, `getGames()`, `createRoom(options)` and `joinRoom(code,name)` exports remain available. `getGames()` returns `{games}` and never sends an account bearer, so it lists public games only. `ApiClient({baseUrl,accountToken,fetch})` supports a separate server and custom fetch implementation; cross-origin browser requests require the server's CORS support.
 
 Game metadata can declare `supports_late_join: false` when its rules cannot admit players after start. The optional capability defaults to true for legacy custom packages. Built-in Jeopardy disables late joining; Common Dice supports it. A room can enable `allow_late_join` only when its game supports the capability.
+
+Since Mini Engine 0.13.2 a manifest can say what is in the box with `contents` (`ContentEntry[]` in the types, SDK 0.9.1): 1–6 items, each a `ContentKind` (`phones`, `controllers`, `cards`, `dice`, `board`, `pawns`, `tiles`, `money`, `drawing_sheet`, `timer`, each at most once) or an object `{kind, count?, label?}` with `count` an integer 1–999 and `label` 1–24 characters, such as `["board", { "kind": "dice", "count": 2 }, { "kind": "pawns", "label": "huizen en hotels" }]`. The site draws the first four in the open box on `/home/new/<id>`, with the line *In de doos: …*; without the field the box holds cards. `getGames()` and `getGame(id)` return it with every item as an object (`ContentItem`). `me dev`, `me game upload` (CLI 0.11.1+) and the server check it; an older server ignores it. Every starter template declares it. Rules and the Dutch names: the build skill's [manifest reference](skills/build-mini-engine-game/references/manifest-and-settings.md).
 
 ## WebSocket client
 
@@ -557,7 +559,7 @@ const data = { questions: [{ question: 'Wie is dit?', image: media.url }] };
 
 ## Releasing
 
-Bump `version` in `package.json`, merge, then tag: `git tag v0.9.0 && git push origin v0.9.0`. The [publish workflow](.github/workflows/publish.yml) runs the full check and publishes the tag to GitHub Packages with the repository's own `GITHUB_TOKEN`; the tag must match the package version.
+Bump `version` in `package.json`, merge, then tag: `git tag v0.9.1 && git push origin v0.9.1`. The [publish workflow](.github/workflows/publish.yml) runs the full check and publishes the tag to GitHub Packages with the repository's own `GITHUB_TOKEN`; the tag must match the package version.
 
 ## Sessions and distribution
 

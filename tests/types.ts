@@ -1,4 +1,4 @@
-import { ApiClient, MiniEngine, type Account, type AccountAchievement, type AchievementEarned, type Ack, type GameInfo, type Manifest, type MediaItem, type MediaList, type MediaRequest, type MediaUpload, type ActionPayloads, type Json, type JsonCompatible, type Realtime, type RealtimeFrom, type RoomSet, type SavedSet, type SetKind, type SetSchema, type SetSummary, type Snapshot, type Clock, type RoomTimer, type TimerFired, type Timers, type PresenceUpdate, type VersionUpdate } from '@casb02/mini-engine-sdk';
+import { ApiClient, MiniEngine, type Account, type AccountAchievement, type AchievementEarned, type Ack, type ContentItem, type ContentKind, type GameInfo, type Manifest, type MediaItem, type MediaList, type MediaRequest, type MediaUpload, type ActionPayloads, type Json, type JsonCompatible, type Realtime, type RealtimeFrom, type RoomSet, type SavedSet, type SetKind, type SetSchema, type SetSummary, type Snapshot, type Clock, type RoomTimer, type TimerFired, type Timers, type PresenceUpdate, type VersionUpdate } from '@casb02/mini-engine-sdk';
 const api = new ApiClient({ baseUrl: 'http://localhost:3000', accountToken: 'secret' });
 void api.createRoom({ game_id: 'vote', config: { host_mode: 'moderator' } });
 // 0.5.2: the creating device is the TV and has no seat.
@@ -168,6 +168,25 @@ void asManifest;
 // @ts-expect-error private is a boolean
 const privateText: GameInfo = { ...manifest, private: 'true' };
 void privateText;
+// 0.13.2: what is in the box, as a kind or an object; the engine returns objects only.
+const boxed: Manifest = { ...manifest, contents: ['board', { kind: 'dice', count: 2 }, { kind: 'pawns', label: 'huizen en hotels' }] };
+void boxed;
+const allKinds: ContentKind[] = ['phones', 'controllers', 'cards', 'dice', 'board', 'pawns', 'tiles', 'money', 'drawing_sheet', 'timer'];
+void allKinds;
+// @ts-expect-error contents knows ten kinds, and card is not one
+const unknownKind: Manifest = { ...manifest, contents: ['card'] };
+void unknownKind;
+// @ts-expect-error count is a number
+const textCount: Manifest = { ...manifest, contents: [{ kind: 'dice', count: '2' }] };
+void textCount;
+// @ts-expect-error an item has kind, count and label, nothing else
+const extraKey: Manifest = { ...manifest, contents: [{ kind: 'dice', colour: 'red' }] };
+void extraKey;
+const listedBox: GameInfo = { ...manifest, contents: [{ kind: 'board' }, { kind: 'dice', count: 2 }] };
+const firstFour: ContentItem[] = (listedBox.contents ?? []).slice(0, 4).map(item => (typeof item === 'string' ? { kind: item } : item));
+void firstFour;
+const boxedInfo: GameInfo = boxed;
+void boxedInfo;
 // @ts-expect-error a manifest cannot make a game private: that is the upload's own private
 const privateManifest: Manifest = { ...manifest, private: true };
 void privateManifest;
